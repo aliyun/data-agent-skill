@@ -69,6 +69,8 @@ virtual_tables 每项指向一个 tables/ 目录下的虚拟表定义文件。�
   - 禁止再填 `row_filter`；
   - `columns` 此时是纯字段说明元数据，必须与 SELECT 输出列一一对应。
 
+**指定隐藏表（replace_tables）**：两种形态均支持。`replace_source: true` 时可声明 `replace_tables: [orders]`，只隐藏列出的物理表，保留 SQL 引用的其余表；未指定时隐藏全部底表，`[]` 不隐藏任何表。`replace_source: false` 时禁止配置此字段，列表不能含空白表名或虚拟表自身。匹配不区分大小写，仅隐藏集合不再解析底表，schema 拉取、权限和 SQL 展开仍使用真实底表；`visibility: virtual_only` 仍优先隐藏全部物理表。
+
 **数据源绑定（bind_datasource）**：单数据源会话可缺省，自动绑定会话内唯一数据源；多数据源会话必须在定义文件中填写 `bind_datasource` 的 db_name（或 instance_id）指定绑定目标。
 
 ## objectives 文件命名

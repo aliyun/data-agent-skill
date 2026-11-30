@@ -69,6 +69,8 @@ Each virtual_tables entry points to a definition file under tables/. The definit
   - filling `row_filter` as well is forbidden;
   - `columns` here is pure descriptive metadata and must correspond one-to-one with the SELECT output columns.
 
+**指定隐藏表（replace_tables）**：两种形态均支持。`replace_source: true` 时可声明 `replace_tables: [orders]`，只隐藏列出的物理表，保留 SQL 引用的其余表；未指定时隐藏全部底表，`[]` 不隐藏任何表。`replace_source: false` 时禁止配置此字段，列表不能含空白表名或虚拟表自身。匹配不区分大小写，仅隐藏集合不再解析底表，schema 拉取、权限和 SQL 展开仍使用真实底表；`visibility: virtual_only` 仍优先隐藏全部物理表。
+
 **Data source binding (bind_datasource)**: in single-datasource sessions it may be omitted and the session's only data source is bound automatically; in multi-datasource sessions the definition file must fill in `bind_datasource` with the db_name (or instance_id) of the binding target.
 
 ## objectives File Naming
