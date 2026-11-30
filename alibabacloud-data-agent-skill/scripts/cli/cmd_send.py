@@ -131,6 +131,7 @@ def _precreate_session(
     custom_agent_id: Optional[str] = None,
     custom_agent_stage: Optional[str] = None,
     title: Optional[str] = None,
+    work_mode: str | None = None,
 ):
     """Pre-create the session via CreateDataAgentSession; returns (session_id, agent_id)."""
     print("Creating session...")
@@ -140,6 +141,7 @@ def _precreate_session(
             title=title or "data-agent-session",
             custom_agent_id=custom_agent_id,
             custom_agent_stage=custom_agent_stage or "prod",
+            work_mode=work_mode,
         )
     except Exception as e:
         print(f"Error: Failed to create session: {e}", file=sys.stderr)
@@ -200,6 +202,7 @@ def start_session_with_message(
     workspace_id = getattr(args, "workspace_id", None) or ""
     custom_agent_id = config.custom_agent_id
     custom_agent_stage = getattr(args, "custom_agent_stage", None) or "prod"
+    work_mode = getattr(args, "work_mode", None)
 
     session_id = ""
     agent_id = ""
@@ -212,6 +215,7 @@ def start_session_with_message(
                 workspace_id=workspace_id or None,
                 custom_agent_id=custom_agent_id,
                 custom_agent_stage=custom_agent_stage,
+                work_mode=work_mode,
             )
         except Exception as e:
             print(f"Error: Failed to create session: {e}", file=sys.stderr)
@@ -238,6 +242,7 @@ def start_session_with_message(
             enable_search=enable_search,
             custom_agent_id=custom_agent_id or None,
             custom_agent_stage=custom_agent_stage,
+            work_mode=work_mode,
             **send_options,
         )
     except Exception as e:
@@ -348,6 +353,10 @@ def cmd_send(args: argparse.Namespace) -> None:
         print("Error: --message/-m is required", file=sys.stderr)
         sys.exit(1)
 
+    if args.session_id and getattr(args, "work_mode", None) is not None:
+        print("Error: --work-mode is only allowed for new sessions, not with --session-id", file=sys.stderr)
+        sys.exit(1)
+
     config = DataAgentConfig.from_env()
     if getattr(args, "custom_agent_id", None):
         config.custom_agent_id = args.custom_agent_id
@@ -380,6 +389,10 @@ def cmd_send_legacy(args: argparse.Namespace) -> None:
         print("Error: --message/-m is required", file=sys.stderr)
         sys.exit(1)
 
+    if args.session_id and getattr(args, "work_mode", None) is not None:
+        print("Error: --work-mode is only allowed for new sessions, not with --session-id", file=sys.stderr)
+        sys.exit(1)
+
     config = DataAgentConfig.from_env()
     if getattr(args, "custom_agent_id", None):
         config.custom_agent_id = args.custom_agent_id
@@ -399,6 +412,7 @@ def cmd_send_legacy(args: argparse.Namespace) -> None:
     session_id, agent_id = _precreate_session(
         client, workspace_id, config.custom_agent_id,
         getattr(args, "custom_agent_stage", None), getattr(args, "title", None),
+        work_mode=getattr(args, "work_mode", None),
     )
     if not _send_on_session(client, args, agent_id, session_id, workspace_id):
         sys.exit(1)

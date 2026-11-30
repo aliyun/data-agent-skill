@@ -790,6 +790,7 @@ class DataAgentClient:
         custom_agent_stage: str = "prod",
         client_token: Optional[str] = None,
         plan_mode: Optional[str] = "force",
+        work_mode: str | None = None,
     ) -> SessionInfo:
         """Create a new Data Agent session.
 
@@ -804,6 +805,8 @@ class DataAgentClient:
             custom_agent_stage: Stage of the custom agent, "prod" (default) or "debug".
             client_token: Optional idempotency token, auto-generated for retries.
             plan_mode: Plan mode: "force" (default, always plan) or "disable" (skip planning).
+            work_mode: Optional interaction mode, "analysis" or "chat", persisted
+                as SessionConfig.WorkMode independently of the quality Mode.
 
         Returns:
             SessionInfo with agent_id and session_id.
@@ -831,6 +834,8 @@ class DataAgentClient:
         session_config = {"Language": "CHINESE", "EnableSearch": enable_search}
         if mode:
             session_config["Mode"] = mode
+        if work_mode is not None:
+            session_config["WorkMode"] = work_mode
         if plan_mode:
             session_config["PlanMode"] = plan_mode
         if custom_agent_id:
@@ -958,6 +963,7 @@ class DataAgentClient:
         enable_search: Optional[bool] = None,
         custom_agent_id: Optional[str] = None,
         custom_agent_stage: str = "prod",
+        work_mode: str | None = None,
     ) -> dict:
         """Send a message to the Data Agent.
 
@@ -1012,6 +1018,9 @@ class DataAgentClient:
                 path still requires explicit pre-creation).
             custom_agent_stage: Stage of the custom agent, ``prod`` (default)
                 or ``debug``.
+            work_mode: Optional interaction mode, ``analysis`` or ``chat``,
+                injected into ``SessionConfig.WorkMode`` independently of Mode.
+                The CLI only accepts it when creating a new session.
 
         Returns:
             Response from the API.
@@ -1041,6 +1050,8 @@ class DataAgentClient:
         if mode:
             # Per-message mode override; supports auto / lite / pro / ultra.
             session_config["Mode"] = mode
+        if work_mode is not None:
+            session_config["WorkMode"] = work_mode
         if plan_mode:
             session_config["PlanMode"] = plan_mode
         if enable_search is not None:

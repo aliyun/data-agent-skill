@@ -118,6 +118,13 @@ def _add_send_message_params(parser: argparse.ArgumentParser) -> None:
         help="Session mode for the created session: auto | lite | pro | ultra (default: backend intelligent decision)",
     )
     parser.add_argument(
+        "--work-mode",
+        choices=["analysis", "chat"],
+        default=None,
+        metavar="WORK_MODE",
+        help="Interaction mode for a new session: analysis | chat (independent of --session-mode; not allowed with --session-id)",
+    )
+    parser.add_argument(
         "--custom-agent-id",
         metavar="AGENT_ID",
         help="Custom Agent ID bound to the session created by this message",
