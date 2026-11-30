@@ -102,6 +102,12 @@ measures:
 - 文件名必须为 `metrics/METRIC-NNN.yaml`；
 - 正文 `metric_id` 必须与文件名一致；objectives、approach 等其他文件对该指标的引用必须与文件名逐字一致。
 
+### 解析与执行边界
+
+推荐每文件一个 YAML 映射；也接受以 `---` 分隔的 frontmatter + YAML 正文，整个文件可包在 Markdown 围栏内。各映射文档合并为**一个指标记录**，后段同名键覆盖前段，不是多个独立指标。平台与校验器递归扫描 `metrics/` 下全部 `.yaml` / `.yml`；新手册及 objective 的 ID 引用仍按 `metrics/METRIC-NNN.yaml` 编写。
+
+取数名依次取 `metric_name`、`name` 中首个非空字符串，只去掉首尾空白，保留内部空格与标点。编写时使用 `metric_name`；若同时有 `name`，两者必须一致。全部扫描文件的取数名不得重复。`required_execution: true` 必须有非空字符串 `sql_template`，去掉可选 SQL 围栏后仍须非空；否则平台不注册，校验判 FAIL。这只检查 SQL 是否存在，不代表语法正确或执行成功。
+
 ### 完整 YAML 骨架（以比值指标为例）
 
 ```yaml
@@ -139,7 +145,8 @@ parameters:
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | metric_id | 必填 | `METRIC-NNN`，必须与文件名一致 |
-| metric_name | 必填 | 指标业务名称（如「实销达成率」） |
+| metric_name | 必填 | 指标业务名称，也是会话内唯一取数键，逐字保留；允许中文、空格、×、全角括号 |
+| required_execution | 报告按指标名取数时必填 | 布尔值 `true`：技能指标必须执行，为报告提供所消费的 DATA 结果 |
 | type | 必填 | 只能取：直接量 / 比值 / 衍生 |
 | format | 必填 | 展示格式，如 百分比 / 金额 / 数量 |
 | definition | 必填 | 一句话口径定义，含判定基准（如「= 1.0 即刚好达标」） |
@@ -154,6 +161,24 @@ parameters:
 | parameters | 视需要 | 模板参数清单，`{name, example, description}` |
 | derived_formula | 衍生必填 | 衍生指标的计算公式 |
 | cross_table | 跨表必填 | `{no_join: true, align_dimensions: [对齐维度]}` |
+
+### 报告消费与必执行指标
+
+数字优先 `$read` objective 产物。模板按指标名取数时（JS `M["实销达成率"]`、`<jarvis-metric name="实销达成率">` 或 `$read cell:DATA-实销达成率`），对应 `metrics/METRIC-NNN.yaml` 必须声明 `required_execution: true`。`metric_id` 仍为手册引用 ID；`metric_name` 即原始业务名与会话内唯一取数键。不新增键字段、不归一化名称、不要求英文改名；两个指标不得争用同一会话取数名。
+
+加到既有手册的元数据小例（保留其完整口径与业务 SQL）：
+
+```yaml
+metric_id: METRIC-016
+metric_name: 实销达成率
+required_execution: true
+```
+
+优先用 schema 标记与 fill_guide 来源声明的 `$read cell:DATA-<metric_name>`；效率优先时可用 `M["原始指标名"]` 读取工程注入命名空间，其中 `M = D.__jarvis_metrics__ || {}`。两者消费同一份必执行 DATA 结果，不是在报告期再查一次 SQL。R1 要求名称精确匹配；必执行指标未被报告消费判 WARN。objective 文件直读无需迁移为必执行指标，既有示例仍有效。
+
+JS 字符串字面量索引与显式 `cell:DATA` 来源可静态匹配名称。`M[names[i]]`、`M?.[names[i]]` 等动态索引判 WARN：静态校验无法确认取数名，零识别不得报匹配 PASS。必执行指标未被任何模板消费仍为 WARN；合法 objective 文件直读不判 FAIL。指标定义错误逐文件报一次；解析失败导致名称未知时跳过名称未匹配诊断，已知名称的指标缺 SQL 则只抑制自身连带错误，仍保留无关错名错误。
+
+SQL 参数由平台先尝试从提问/上下文通过 LLM 批量补参；补参失败才可能保留字面量占位符。显式 `{参数名:值}` 输入有帮助，但不是唯一替换机制；其他输入格式不保证必然 0 行。须写清参数名、示例与日期格式，并核验补参后的查询与结果。
 
 ### 指标手册关键规则（必须全量遵守）
 

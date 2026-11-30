@@ -35,6 +35,14 @@ gates:
       When aggregating across channel granularity, aggregate the numerator and denominator first then divide;
       SUM/AVG over sales shares or achievement rates themselves is forbidden.
       Applies only when this objective involves cross-granularity aggregation.
+  - id: G5
+    type: table
+    title: Monthly sales DATA result
+    check: |-
+      [METRIC-001] must execute for the reporting month across all channels and tracks, without channel or track filters.
+      DATA-Monthly Sales Volume contains exactly 1 row and 1 column named monthly_sales.
+      The value matches the Sales Qty total in channel_sales_distribution.csv.
+      The monthly-sales-metric template reads cell:DATA-Monthly Sales Volume; it does not run another report SQL query.
 metrics_deps:
   - id: METRIC-001
     usage: |-

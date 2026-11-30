@@ -1,5 +1,6 @@
 metric_id: METRIC-001
 metric_name: Monthly Sales Volume
+required_execution: true
 type: direct
 format: quantity
 definition: Total sales copies across all channels (or a specified channel/track) within the reporting month; 0 means confirmed zero sales, NULL means no invoiced activity

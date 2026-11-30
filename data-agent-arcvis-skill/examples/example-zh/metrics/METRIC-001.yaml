@@ -1,5 +1,6 @@
 metric_id: METRIC-001
 metric_name: 当月销量
+required_execution: true
 type: 直接量
 format: 数量
 definition: 报告月内全渠道（或指定渠道/曲目）的销量份数合计；0 表示确认零销量，NULL 表示未开票

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "当月销量指标直读报告数据",
+  "type": "object",
+  "properties": {
+    "report_month": {
+      "type": "string",
+      "pattern": "^[0-9]{6}$",
+      "description": "报告月份，yyyyMM，与必执行指标的月份参数一致"
+    },
+    "sales_rows": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "description": "输出 {\"$read\":{\"source\":\"cell:DATA-当月销量\",\"orient\":\"records\",\"column_map\":{\"当月销量\":\"monthly_sales\"}}}；下述结构描述 resolve 后的结果，不手填数字",
+      "items": {
+        "type": "object",
+        "properties": {
+          "monthly_sales": {"type": "number", "description": "报告月全渠道、全部曲目销量（份）"}
+        },
+        "required": ["monthly_sales"],
+        "additionalProperties": false
+      },
+      "x-direct-read-allowed": {
+        "orient": "records",
+        "column_map": {"当月销量": "monthly_sales"}
+      }
+    }
+  },
+  "required": ["report_month", "sales_rows"],
+  "additionalProperties": false
+}

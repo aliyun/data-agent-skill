@@ -1,0 +1,3 @@
+report_schema = "standalone"
+schema_version = "1"
+description = "Required Monthly Sales Volume example: all channels and tracks for the reporting month, read through cell:DATA-Monthly Sales Volume and __jarvis_metrics__ from the same DATA result; no metrics.jsonl."

@@ -1,6 +1,6 @@
 # Web Report Template Package (standalone) Authoring Contract
 
-This volume is the **single authoritative source** for web report template production, covering two output forms: templates embedded in a skill package (`report/web_report/<theme_id>/`, joint production with the skill recommended) and standalone template packages (delivered separately, uploaded via the console). A template package is a self-contained report template: `schema.json` (LLM filling contract) + `template.html` (self-contained renderer) + `manifest.toml` (kind declaration); at runtime there is exactly one LLM JSON filling + string injection, zero build steps; the SQL in `metrics.jsonl` is the exception direct-output channel.
+This volume is the **single authoritative source** for web report template production, covering two output forms: templates embedded in a skill package (`report/web_report/<theme_id>/`, joint production with the skill recommended) and standalone template packages (delivered separately, uploaded via the console). A template package is a self-contained report template: `schema.json` (LLM filling contract) + `template.html` (self-contained renderer) + `manifest.toml` (kind declaration); at runtime there is exactly one LLM JSON filling + string injection, zero build steps; embedded templates forbid `metrics.jsonl`; standalone packages without a skill retain it only as a discouraged compatibility fallback. Named skill metric reads consume required-execution DATA results, not a report-time second SQL channel.
 
 This volume is **self-contained**: all contracts of a template package live in this document, with structural validation carried by the bundled script `scripts/validate_template.py` (an executable contract). A finished template package must pass both structural validation and the semantic consistency review; only passing both counts as done.
 
@@ -9,9 +9,9 @@ This volume is **self-contained**: all contracts of a template package live in t
 | Form | Location | Data source guarantee | Delivery |
 |---|---|---|---|
 | **Embedded in skill package (recommended)** | skill package `report/web_report/<theme_id>/` | objective gates lock the existence and format of direct-read source files (R4 linkage, section 7) | delivered with the whole skill package |
-| Standalone template package | `<theme_id>/` as its own package | relies on the session happening to produce matching data, or metrics direct output | console upload (section 11) |
+| Standalone template package | `<theme_id>/` as its own package | relies on session artifacts; metrics.jsonl is a discouraged compatibility fallback only | console upload (section 11) |
 
-Both forms have exactly the same file structure:
+Both forms share the core structure below; `metrics.jsonl` is allowed only in standalone packages without a skill, never embedded templates:
 
 ```
 <theme_id>/                       # directory name is the theme ID; use a semantic English name (e.g. sales_weekly)
@@ -19,11 +19,11 @@ Both forms have exactly the same file structure:
   schema.json       # required: JSON Schema (draft 2020-12), the LLM filling contract
   template.html     # required: self-contained HTML with the unique __REPORT_DATA__ injection point
   fill_guide.md     # optional but strongly recommended: per-field filling guide; directly determines fill quality
-  metrics.jsonl     # optional: fixed-metric SQL, direct engine output (exception channel, see 6.4)
+  metrics.jsonl     # standalone without skill only: discouraged compatibility fallback (6.4)
   sample_data.json  # optional (per this spec): sample data for preview/regression; not read at runtime
 ```
 
-If any of the three required files is missing or fails validation, the platform explicitly errors on load — **there is no silent fallback**.
+If a required file is missing or violates a platform load constraint (section 8), the platform explicitly errors on load — **there is no silent fallback**. Authoring checks are distinct from current platform load checks: schema `properties` must declare neither `metrics` nor `__jarvis_metrics__`; a new-spec FAIL must not be described as current platform load rejection.
 
 When the user only wants a report template with no analysis-method distillation need, producing it embedded as a "minimal skill shell" is still recommended (data-supply objective + template package); see the "Reverse production: minimal skill shell" section of references/report-structure.md.
 
@@ -32,15 +32,15 @@ When the user only wants a report template with no analysis-method distillation 
 Users usually have only an HTML that "looks good" and don't understand the templating data mechanism. After receiving the finished HTML, **first walk through the page content block by block, then confirm the following questions with the user** — the answers directly determine the data attribution in section 3:
 
 1. **Which numbers / detail tables should be carried over directly from analysis outputs every time a report is produced?** (the default recommended path of joint production: $read direct-read, with the skill package's gates guaranteeing source-file existence and stable format — sections 4 and 5)
-2. **Which numbers / tables should be queried live from the database every time?**
-   - User-named items only; do not proactively push unnamed items to direct output (see the section 3 decision principles)
-   - For named items → follow up: can you provide the query SQL (or describe the retrieval logic)? Do you know the database name?
-   - Named for direct output but can't write SQL → fine, fall back to AI analysis filling (see the section 3 decision tree)
+2. **Which numbers / tables require fresh retrieval every run?**
+   - In a skill, guarantee retrieval through objective outputs or `required_execution: true` metric manuals, not metrics.jsonl.
+   - For named items, ask for the authoritative SQL / retrieval logic and database; never fabricate SQL.
+   - For a standalone package without a skill, recommend joint production first; metrics.jsonl remains a discouraged compatibility fallback only (6.4).
 3. **Which text should the AI rewrite based on each run's analysis results?** (conclusions, recommendations, anomaly attribution, etc.)
 4. **Which content is fixed?** (headers/footers, section titles, legend notes — kept verbatim in the template)
 5. **Are the report title and time range fixed or changing per run?** (generation time uses the `{{current_time}}` placeholder, replaced automatically at runtime — never hard-code)
 6. **Where chart data comes from — same as questions 1 / 2**: keep the chart structure (type, colors), strip the data.
-7. **"List all records satisfying X"-type full-detail tables**: you must follow up on whether the selection condition can be formalized (keywords, regex, field conditions). If formalizable → write the condition into the gate producing that detail, write the full set to disk, and direct-read (or SQL-conditional direct output); having the LLM "find all" from analysis context inevitably drops items — **full-detail tables must never be hand-filled by the LLM**.
+7. **"List all records satisfying X"-type full-detail tables**: you must follow up on whether the selection condition can be formalized (keywords, regex, field conditions). If formalizable → write the condition into the gate producing that detail, write the full set to disk, and direct-read (fresh SQL retrieval belongs in the objective or required-execution skill metric); having the LLM "find all" from analysis context inevitably drops items — **full-detail tables must never be hand-filled by the LLM**.
 8. **Statistical cutoff semantics**: are all metrics uniformly filtered to the same cutoff point? Are stock-type metrics (sales, installed base) intentionally unfiltered in time? The answers directly determine the retrieval and SQL WHERE semantics (see 9.1).
 
 After asking, form a "content block → data source" list and confirm it with the user before starting.
@@ -66,19 +66,20 @@ What is this content block?
 │       fill_guide.md must state where the field comes from, how to fill it, what is forbidden
 ├── Deterministically derivable from the two categories above (sums, sorting, shares, YoY...)
 │     → compute at runtime in template.html's JS; never have the LLM fill it
-└── Fixed-semantics retrieval the user explicitly names as "query this number/table live from
-    the database each time", or a full-detail selection condition already formalized as SQL
-      → metrics.jsonl SQL direct output (exception channel, see 6.4; independent of the
-        analysis chain — use with care)
+└── Read by metric name (fresh fixed-semantics retrieval or a named DATA result)
+      → skill metrics/METRIC-NNN.yaml declares required_execution: true;
+        prefer marked $read cell:DATA-<metric_name> with fill_guide declaration;
+        efficiency-first JS may consume M["original metric name"] from the same DATA result.
+        Embedded templates forbid metrics.jsonl; standalone without skill: compatibility only (6.4).
 ```
 
 Decision principles:
 
-- **Numbers prefer direct-read in joint production**: when skill package and template are designed as one, numbers / tables in the report default to $read direct-read of objective on-disk outputs — the same data is both gate-verified and reported, physically same-source, never disagreeing; metrics.jsonl is used only for user-named live queries or formalized full-detail extracts;
-- **Only what is explicitly named gets direct output**: metrics direct output is off by default, used only for fixed-semantics retrieval the user names as "query this live each time"; being writable as SQL ≠ should be direct output;
+- **Numbers prefer direct-read in joint production**: default to $read of objective outputs so verified and reported data share a source; named metric reads require `required_execution: true`, preferably cell direct-read, with JS consumption of the same DATA result acceptable for efficiency;
+- **No second channel in embedded templates**: metrics.jsonl is forbidden even for user-named live queries or full-detail extracts; guarantee those results in objectives or required-execution skill metrics. Standalone without a skill: discouraged compatibility fallback only;
 - **Flexible content is never direct-read or direct-output**: content that requires picking highlights, summarizing, narrative organization, or working with this run's analysis context goes to LLM filling even when the underlying data could be direct-read — direct read/output would freeze flexible elaboration into a fixed shape, reducing the report's value;
 - **Whatever JS can compute never enters the schema** — the fewer schema fields, the more stable the filling;
-- **Full-detail tables must never be LLM-hand-filled**: for "list all records satisfying X" requirements, formalize the condition into SQL / regex (e.g. DTC codes with `REGEXP '[PBCU][0-9][0-9A-Z]{3,5}'`), have gates guarantee the full set on disk for direct-read, or SQL-conditional direct output; this is a hard completeness requirement — guide the user toward formalization even if they didn't ask;
+- **Full-detail tables must never be LLM-hand-filled**: for "list all records satisfying X" requirements, formalize the condition into SQL / regex (e.g. DTC codes with `REGEXP '[PBCU][0-9][0-9A-Z]{3,5}'`), have gates guarantee the full set on disk for direct-read, or a required-execution skill metric's complete DATA result; standalone metrics.jsonl is compatibility only (6.4). This is a hard completeness requirement — guide the user toward formalization even if they didn't ask;
 - LLM fields must be "results that actually exist in the analysis context"; fill_guide states that fabrication is forbidden;
 - For core counts in LLM copy that share a metric with KPI cards, use the placeholder same-source mechanism (see 6.5);
 - **Clarify statistical cutoff semantics first** (question 8 in section 2).
@@ -98,15 +99,15 @@ Decision principles:
 4. **Write the consuming JS**: read uniformly from an alias for static-check friendliness:
    ```javascript
    var D = window.__RT_DATA__ || {};
-   var M = D.__jarvis_metrics__ || D.metrics || {};
+   var M = D.__jarvis_metrics__ || {};
    ```
-   - `__jarvis_metrics__` is the namespaced engineering-injected metrics key (always written); `metrics` is the legacy compatibility key, dual-written by engineering only when the schema does not declare `metrics`. New templates should prefer the new key;
+   - `__jarvis_metrics__` is the engineering-injected metrics namespace. Consume `M["original metric name"]`; metric_name must exactly match a required-execution skill manual (7.1). Preserve Chinese, spaces, ×, and full-width parentheses; do not invent a separate key or require English renaming;
    - initialize charts after `window load` (avoids the zero-width container timing race) and register resize;
    - degrade each missing data source to a placeholder card ("data unavailable") — **the page never blanks out or throws**;
    - wrap every render function in try/catch so a single point of failure doesn't take out other modules.
-5. **Write schema.json**: declare only LLM-filled fields; `properties` **must not contain the engineering reserved key `__jarvis_metrics__`**; `metrics` may be declared as an LLM-filled field (once declared, engineering never overwrites it and engineering data is read via `__jarvis_metrics__` instead); prefer marking large-table / detail fields as direct-read (section 4).
+5. **Write schema.json**: declare only LLM-filled / direct-read fields; `properties` **must declare neither `metrics` nor `__jarvis_metrics__`**. Prefer direct-read markers for numbers / large tables / details (section 4).
 6. **Write fill_guide.md**: per field, state the data source (which kind of result in the analysis context), format examples, prohibitions, and the source objective; direct-read fields add the direct-read mark and column mapping (mark format in section 5, linkage in section 7).
-7. **Make sample_data.json**: copy the hard-coded values from the finished HTML back as samples (including a hand-mocked engineering key `__jarvis_metrics__`, and the legacy `metrics` key when the schema does not declare it; direct-read fields as the post-resolve flattened shape) for preview regression comparison.
+7. **Make sample_data.json**: copy the hard-coded values from the finished HTML back as samples (including a hand-mocked engineering namespace `__jarvis_metrics__`; direct-read fields as the post-resolve flattened shape) for preview regression comparison.
 8. **Two reviews** (sections 8 and 9): structural validation + semantic review all pass, and the browser confirms visual fidelity — only then is it done.
 
 ## 4. $read Program Direct-Read (template-side contract)
@@ -123,7 +124,7 @@ The LLM emits at the marked field position:
 
 | Key | Required | Description |
 |---|---|---|
-| `source` | yes | `file:<full path>` or `cell:DATA-<name>`, must appear in the session's analysis-artifact list |
+| `source` | yes | `file:<full path>` or `cell:DATA-<metric_name>`, registered in the session's analysis-artifact list; skill cell names exactly match a required-execution metric |
 | `sheet` | no | Excel sheet name; required for multi-sheet files (a missing sheet errors out directly, no fallback) |
 | `orient` | no | Read shape: `records` / `columns` / `matrix`; defaults to the marked suggestion |
 
@@ -153,7 +154,15 @@ Declare `x-direct-read-allowed` on the schema node needing direct-read (top-leve
 
 - `orient` (optional): the suggested read shape for the field, default `records`;
 - `column_map` (optional): a deterministic rename table of **source column name → schema field name**, applied key by key after orient reshaping; without it, source column names must match schema field names verbatim;
-- the marker does not prevent the field from still being hand-filled — on direct-read failure (missing source / shape mismatch), convert to hand-filling per the rejection message; never rewrite or fabricate data to force a direct read.
+- the marker does not prevent hand-filling, but missing-source / shape failures must be diagnosed. Reconstruct only small fields from verified results; never fabricate data, and never hand-fill full-detail or large tables (section 3). Repair their source/shape contract instead.
+
+For a named skill metric, use the same marker syntax on the consuming field, then emit, for example:
+
+```json
+{"$read": {"source": "cell:DATA-Sales Achievement Rate", "orient": "records"}}
+```
+
+The original metric_name is preserved after `DATA-`. The schema still describes the resolved rows (with column_map where needed); fill_guide must declare the exact cell source on the objective/gate source line (section 5).
 
 ### 4.3 The Three orient Shapes (output shape must align with the schema structure)
 
@@ -163,19 +172,19 @@ Declare `x-direct-read-allowed` on the schema node needing direct-read (top-leve
 | `columns` | column arrays: `{column: [values...], ...}` | grouped data consumed per column |
 | `matrix` | `[{"name": first-column value, "counts": [remaining numeric columns]}, ...]` | row name + numeric vector (one object per row, fixed key names) |
 
-On shape mismatch the final validation rejects (with a summary of the actually injected shape); fix orient / source per the summary or convert to hand-filling.
+On shape mismatch the final validation rejects (with a summary of the actually injected shape); fix orient / source per the summary; hand-filling is limited to small verified fields, never full-detail or large tables.
 
 ### 4.4 Source Constraints
 
 - `file:` sources support only `.csv` / `.xls` / `.xlsx` and must be files registered in the session's **analysis-artifact list** — instructions pointing outside the list error out directly;
-- `cell:` sources support only metric cells whose names start with `DATA-`;
+- `cell:` sources support only `DATA-` metric cells; with a skill, `cell:DATA-<metric_name>` must match a `required_execution: true` manual exactly (R1), not an objective deliverables filename;
 - row limit **1000**: beyond that, the first 1000 rows are kept (the truncation is logged). For data that must be shown in full, keep the on-disk file ≤ 1000 rows (pre-aggregate, paginate, or summarize) — do not expect direct-read to haul an entire large table.
 
 ### 4.5 The Shape Contract Has Zero Elasticity (important)
 
 `$read` does exactly three things: **read, rename columns, truncate**. It has no pivoting, aggregation, derivation, or type conversion:
 
-- the source file's shape (wide/long table, row granularity, column order) is the contract itself. Changing the source from wide to long breaks column_map immediately, and the field can only fall back to hand-filling;
+- the source file's shape (wide/long table, row granularity, column order) is the contract itself. Changing the source from wide to long breaks column_map immediately, and direct-read is rejected until source/schema are repaired; do not hand-fill full-detail or large tables;
 - type caveats: csv/excel type inference can swallow leading zeros or treat `N/A` as missing — for columns relying on these fragile types (codes, order numbers), write them as text on disk (quote leading zeros or use text format);
 - this is why the section 5 "direct-read source-file contract" exists: the skill package must lock the direct-read source file's format; the stability of direct-read = the stability of the source file format.
 
@@ -206,11 +215,19 @@ program carries the data over from the source file.
 Column mapping (column_map): raw fault description → raw_text, claim count → count.
 ```
 
-The validator extracts marks by the `Direct read: {filename}` pattern (Chinese packages may equivalently write `直读：{文件名}`) and checks the file is in that objective's `deliverables` (R4, section 7).
+File marks use `Direct read: {filename}` (Chinese: `直读：{文件名}`) and close to that objective's `deliverables` under R4.
+
+Cell marks use the new form on the same source line:
+
+```markdown
+Source: objective_1/G1 (Direct read: cell:DATA-Sales Achievement Rate)
+```
+
+Chinese equivalent: `来源：objective_1/G1（直读：cell:DATA-实销达成率）`. The exact suffix closes to a required-execution skill `metric_name` under R1, not to a deliverables file. Declare schema marker, orient and column mapping as for file reads; cell shape/column stability is the DATA result contract, without a filename/format lock.
 
 ### Iteration discipline: changing the source file format = breaking the direct-read contract
 
-When iterating the skill package, changing a direct-read file's filename / column names / shape / format **must be synchronized on the template side**: column_map (column-name changes) → schema.json (structure changes) → fill_guide marks and column mapping → sample_data.json → re-run the full reviews of sections 8 and 9. Change only one side, and after the other side breaks, the live symptom is that section degrading to hand-filling (quality drop) or missing data — no error, just quietly getting worse.
+When iterating the skill package, changing a direct-read file's filename / column names / shape / format **must be synchronized on the template side**: column_map (column-name changes) → schema.json (structure changes) → fill_guide marks and column mapping → sample_data.json → re-run the full reviews of sections 8 and 9. Changing only one side breaks the contract: the direct-read field may be rejected or data may be missing. A legacy hand-fill fallback can conceal the drift, but is not acceptable for full-detail or large tables; repair the contract before delivery.
 
 ## 6. File Contracts (self-contained; this is the authority)
 
@@ -230,8 +247,7 @@ description = "template description"  # recommended; delivery notes such as pend
   //    instructions; the program resolves and injects) ——
   "title": "...",
   "summary": "...",
-  // —— injected by engineering: the namespaced key is always written;
-  //    schema.json must not declare it ——
+  // —— engineering-injected namespace; schema.json must not declare it ——
   "__jarvis_metrics__": {
     "metric_name_1": {
       "sql": "...",
@@ -240,15 +256,11 @@ description = "template description"  # recommended; delivery notes such as pend
       "data_preview": "...",
       "description": "..."
     }
-  },
-  // —— legacy compatibility key: dual-written by engineering only when schema.json
-  //    properties does not declare "metrics" (same shape as the new key); when
-  //    declared, "metrics" belongs to LLM filling and engineering never overwrites it ——
-  "metrics": { }
+  }
 }
 ```
 
-- pure BI templates (no LLM filling): leave schema `properties` as `{}`; runtime skips the LLM and template.html consumes `data.metrics` (legacy dual-write) or `data.__jarvis_metrics__`;
+- pure BI templates (no LLM filling): leave schema `properties` as `{}`; runtime skips the LLM and template.html consumes `data.__jarvis_metrics__`;
 - optional markers: `<jarvis-metric name="xxx" layout="table" title="Title">` references metrics data rendered by engineering; `{{current_time}}` is replaced with the current time at runtime.
 
 ### 6.3 schema.json / fill_guide.md Essentials
@@ -260,16 +272,15 @@ description = "template description"  # recommended; delivery notes such as pend
 - mark large-table / detail fields with `x-direct-read-allowed` (section 4); the marked node's items structure is the post-resolve shape contract;
 - fill_guide has one section per field containing: data source (which kind of artifact in context), source objective mark (direct-read fields add the direct-read mark, section 5), examples, prohibitions (no fabrication, no omission; reconciliation invariants such as `before + after == count`).
 
-### 6.4 metrics.jsonl (the exception channel)
+### 6.4 metrics.jsonl (standalone compatibility fallback only)
 
-metrics.jsonl is a **second data channel independent of the analysis chain**: its SQL runs directly against the database at report time, bypassing the skill package's analysis process and gate verification. It is therefore an exception channel, used only for: fixed-semantics retrieval the user names as "query live each time", or full details whose selection condition has been formalized as SQL; the default paths are $read direct-read of analysis outputs (same-source numbers) or LLM filling.
+**Embedded skill templates forbid metrics.jsonl**, including minimal skill shells and user-named live queries. Put retrieval in objective outputs or `metrics/METRIC-NNN.yaml` with `required_execution: true`. JS / jarvis-metric / cell reads then consume the same skill DATA result.
 
-Accept two inherent limitations when using it; the authoring essentials revolve around them:
+**Standalone packages without a skill do not prohibit metrics.jsonl, but do not recommend it**: retain it only as a compatibility fallback, and recommend joint production first. This legacy channel queries at report time and can drift from analysis semantics; cross-check filters and cutoffs (9.1). It is not the source model for new embedded templates.
 
-1. **Semantics-drift risk**: when the template SQL's WHERE semantics diverge from the analysis outputs' semantics, report numbers disagree with analysis conclusions (item-by-item cross-check in 9.1);
-2. **Silent empty data from placeholders**: `{param}` placeholders are replaced by exact key match against user input shaped `{param:value}` — a mismatched key name or a different input format leaves the placeholder executing literally: the query succeeds with 0 rows, **no error**. Parameter names must match verbatim the key names you guide the user to type, and required parameters and date formats must be stated in the manifest description / fill_guide.
+Parameter completion is not limited to exact `{param:value}` substitution. The platform first attempts **LLM batch parameter completion** from the request/context; failed completion may leave `{param}` literal. Such a query may return empty data, nonempty data, or an error depending on SQL/data — a different user input format does **not** guarantee zero rows. State required parameters and date formats in manifest/fill_guide and verify the resolved SQL and result.
 
-One JSON object per line:
+Legacy file format: one JSON object per line (reference example retained):
 
 ```json
 {"name": "total_sales", "sql": "SELECT COUNT(*) AS total_sales FROM ...", "description": "total sales", "db_id": "12345678"}
@@ -277,27 +288,23 @@ One JSON object per line:
 
 | Field | Required | Description |
 |------|------|------|
-| `name` | yes | unique identifier, matching `M.<name>` in JS and `<jarvis-metric name>` |
-| `sql` | yes | the query; supports `{param}` placeholders (parsed and replaced from the user's question at execution) |
-| `description` | no | description (note the semantics here when stock-type metrics are intentionally unfiltered in time) |
-| `db_id` / `db_name` | no | data source; when empty, the session's first database source is used |
+| `name` | yes | unique original retrieval name, consumed as `M["original name"]` or `<jarvis-metric name>` |
+| `sql` | yes | authoritative query; supports `{param}` placeholders completed at execution |
+| `description` | no | semantics, including intentional lack of time filtering for stock-type metrics |
+| `db_id` / `db_name` | no | data source; if empty, the session's first database source is used |
 
-- column aliases are the JS consumption contract; once you pick them, don't change them;
-- bake session-specific parameters (codes, dates) into the SQL where possible; when a dynamic parameter is truly needed, use a `{param}` placeholder and follow the placeholder discipline above;
-- **when you cannot provide db_id/db_name**: write the SQL and name as usual, leave db fields empty (runtime defaults to the session source), and note in the manifest `description` that "metrics depend on the session's bound data source; use this template in a session on the corresponding data source";
-- numbers you cannot write SQL for: degrade to a schema field for LLM filling; never force a fabricated SQL;
-- every metric in a skill-package-embedded template must additionally satisfy the R1 linkage (section 7).
+Keep business SQL and column aliases unchanged. Use dynamic placeholders only when needed; never fabricate SQL. If db fields are omitted, state the required session data source in manifest description. Standalone legacy names close to this file; skill-backed names close to required-execution manuals under R1, never to this second channel.
 
 ### 6.5 The Placeholder Same-Source Mechanism for Core Counts in LLM Copy (strongly recommended)
 
 Writing "this number must follow metric X" in fill_guide is only a soft prompt constraint — the LLM may still mis-copy or re-count, making the copy disagree with the KPI cards. For core counts sharing a metric with a KPI card, upgrade to a template-render-time replacement **hard constraint**:
 
-- schema / fill_guide convention: LLM copy writes `{metric_name}` placeholders for core counts and `{pct:metric_name}` for percentages; derived values (YoY/MoM, within-group shares and other numbers requiring LLM computation and judgment) are still filled by the LLM itself;
-- template.html provides fillVars(), reading the metric's first row/first column at render time — physically same-source:
+- schema / fill_guide convention: LLM copy writes `{metric_name}` placeholders for core counts and `{pct:metric_name}` for percentages; deterministic derived values (YoY/MoM, within-group shares) are computed in JS from the same source, never LLM-filled; only qualitative interpretation is LLM-authored;
+- template.html provides fillVars(), reading the same required-execution DATA result via scalar(name) / `M[name]` (or the same resolved objective field). Preserve the exact name, including Chinese, spaces, ×, and full-width parentheses; a `\w`-only regex is insufficient. Do not trim/rename the captured key. This is physically same-source, not a second SQL channel:
 
 ```javascript
 function fillVars(text) {
-  return (text || "").replace(/\{(pct:)?(\w+)\}/g, function(_, isPct, name) {
+  return (text || "").replace(/\{(pct:)?([^{}]+)\}/g, function(_, isPct, name) {
     var v = scalar(name);              // metric first row, first column
     if (v === null) return "—";        // fallback when the metric is missing
     return isPct ? pct(v) : num(v);
@@ -312,27 +319,13 @@ function fillVars(text) {
 
 ## 7. Linkage with Analysis-Stage Gates (R1/R2/R4)
 
-A template package is not an isolated artifact: every metric, every LLM-filled field, and every direct-read source file must trace to some objective's gate output. Formal definitions and the backfill working method are in references/report-structure.md; only the authoring essentials are listed here.
+For a skill-backed template, every metric, LLM-filled field, and file/cell direct-read source must have an analysis-stage owner: objective/gate source marks plus R1 required-execution metric closure where applicable. Standalone packages without a skill cannot claim these gate guarantees. Formal definitions and the backfill working method are in references/report-structure.md; only the authoring essentials are listed here.
 
-### 7.1 metrics.jsonl name linkage (aligning R1)
+### 7.1 Template retrieval-name linkage (aligning R1)
 
-Every metric's `name` in metrics.jsonl must be covered, in either of two ways:
+For skill-backed templates, collect all literal names read by JS `M["original metric name"]`, `<jarvis-metric name="original metric name">`, and `cell:DATA-<metric_name>` declarations/read instructions. Each must exactly match a session-unique `metric_name` in `metrics/METRIC-NNN.yaml` with `required_execution: true`; no match, ambiguity, or missing/false required_execution is FAIL. A required-execution metric with no report consumer is WARN, reviewed individually.
 
-- **the name is directly a `METRIC-NNN`**: the metric already exists in the metric manuals and some objective's `metrics_deps` or `gates[].metrics` references it — suitable for core metrics whose semantics are already registered;
-- **free naming + the gate declares `ext.report_metrics`**: declare on the gate responsible for producing that data:
-
-```yaml
-gates:
-  - id: G1
-    type: table
-    title: Achievement rate table
-    check: |-
-      The output contains 12 month rows and 3 fixed columns (Month / Reported Value / Definition).
-    ext:
-      report_metrics: [monthly_achievement_trend]
-```
-
-With neither, validation FAILs. The metric's SQL semantics must match the owning gate's outputs — the gate is the verification source for the semantics.
+`metric_id` is the manual-reference ID, not an alternative retrieval key. Keep the original business metric_name, including Chinese, spaces, ×, and full-width parentheses; no extra key field or English renaming. `ext.report_metrics` and old metrics.jsonl name matching no longer satisfy R1. File-only objective direct-read needs no required-execution migration. Standalone legacy packages without a skill use only the 6.4 compatibility rules, not skill-manual linkage.
 
 ### 7.2 fill_guide.md source marks (aligning R2)
 
@@ -351,13 +344,15 @@ A field without a source mark is a WARN; a mark pointing to a nonexistent object
 
 ### 7.3 Direct-read source-file linkage (aligning R4)
 
-Every `Direct read: {filename}` mark in fill_guide (Chinese packages: `直读：{文件名}`):
+File-source branch: every `Direct read: {filename}` mark in fill_guide (Chinese: `直读：{文件名}`):
 
 - must sit on the same line as the source mark, shaped `Source: objective_N/G<id> (Direct read: {filename})`;
 - the filename must appear in the referenced objective's `deliverables[].file` — otherwise FAIL;
 - that deliverable should declare its `columns` list (a direct-read source without a column contract is a WARN).
 
-When schema contains `x-direct-read-allowed` markers but fill_guide has no direct-read marks anywhere, a WARN is emitted — state the expected source file and column mapping per field so the direct-read path has design-time guarantees.
+Cell-source branch: `Source: objective_N/G<id> (Direct read: cell:DATA-<metric_name>)` closes to an exact required-execution metric under R1, not to `deliverables[].file`. The objective/gate must exist, and schema marking plus fill_guide orient/column mapping are required.
+
+When schema contains `x-direct-read-allowed` but fill_guide has no file/cell direct-read marks, emit WARN; declare the expected source and column mapping per field.
 
 ## 8. Structural Validation and Preview
 
@@ -365,7 +360,7 @@ Validation comes in two tiers; **prefer the strong tier** — downgrade to the w
 
 ### 8.1 Strong validation (preferred): script machine checking
 
-Two stdlib-only scripts are bundled (jsonschema is an optional enhancement); the template directory can be anywhere:
+Standalone template validation and preview are stdlib-only (jsonschema optional); when a template is linked to a skill, validation requires PyYAML to read metric manuals and check required_execution / exact metric_name. The template directory can be anywhere:
 
 ```bash
 # Item-by-item package validation; prints [pass]/[warn]/[fail]; non-zero exit on any fail
@@ -375,7 +370,9 @@ python scripts/validate_template.py <template-package-directory>
 python scripts/preview_template.py <template-package-directory>
 ```
 
-The validator covers: manifest required keys, schema validity and the reserved key `__jarvis_metrics__` (declaring `metrics` is allowed — it belongs to LLM filling), unique injection point, the `__RT_DATA__` bridge, static checking of JS fields against schema, legality of `x-direct-read-allowed` markers, jarvis-metric cross-checks, metrics.jsonl line legality, fill_guide field coverage, and sample_data conformance to schema (when jsonschema is installed). On Python < 3.11, manifest validation automatically degrades to regex parsing (with a warn).
+Required validation coverage: manifest keys; schema validity with neither `metrics` nor `__jarvis_metrics__` in properties; unique injection point and `__RT_DATA__` bridge; JS/schema field consistency; direct-read marker legality; exact JS / jarvis-metric / cell name matching to required-execution skill metrics; unused required metrics WARN; embedded metrics.jsonl FAIL (standalone legacy line legality only); fill_guide source/field coverage; sample conformance (jsonschema optional). On Python < 3.11, manifest parsing degrades to regex with WARN.
+
+These are authoring acceptance checks, not all current platform load checks. Confirm the bundled validator implements the new checks; supplement any gaps manually and report them explicitly. Do not equate authoring FAILs with current platform load rejection.
 
 Whole-skill validation (validate_skill.py) automatically invokes validate_template.py for every theme under report/web_report/ and additionally validates the section 7 linkage contracts (R1/R2/R4).
 
@@ -392,11 +389,11 @@ Whole-skill validation (validate_skill.py) automatically invokes validate_templa
 When the user's environment has no python3 or cannot run scripts, the AI **reads through the template package files**, checks the following list item by item, and reports conclusions to the user line by line:
 
 - [ ] manifest.toml contains `report_schema = "standalone"` and `schema_version`
-- [ ] schema.json is valid JSON and `properties` contains no engineering reserved key `"__jarvis_metrics__"` (`"metrics"` may be declared — it belongs to LLM filling)
+- [ ] schema.json is valid JSON; `properties` declares neither `metrics` nor `__jarvis_metrics__` (authoring checks are distinct from platform load checks)
 - [ ] the injection placeholder literal appears **exactly once** in template.html (comments included), shaped like `window.__RT_DATA__ = <placeholder>;` in a JS expression position
-- [ ] every `data.field` read by JS is declared in schema properties (or is an engineering key: `__jarvis_metrics__` / `metrics` when undeclared)
+- [ ] every `data.field` read by JS is declared in schema properties (or is the engineering-injected namespace `__jarvis_metrics__`)
 - [ ] `x-direct-read-allowed` markers have legal orient values (records/columns/matrix) and column_map is a string mapping
-- [ ] every `<jarvis-metric name>` is defined in metrics.jsonl; every metrics.jsonl line is valid with a unique name
+- [ ] skill-backed JS / jarvis-metric / cell names exactly match required-execution metric_name; unused required metrics are reviewed WARNs; embedded metrics.jsonl is absent; standalone legacy metrics.jsonl names/lines are legal and unique
 - [ ] fill_guide.md covers all schema fields
 - [ ] sample_data.json's structure matches schema (by eye)
 
@@ -411,25 +408,30 @@ Preview likewise: when `preview_template.py` cannot run, the AI may hand-seriali
 | # | Constraint |
 |---|------|
 | 1 | manifest.toml parses and `report_schema = "standalone"` |
-| 2 | schema.json is valid JSON and `properties` contains no engineering reserved key `"__jarvis_metrics__"` (`"metrics"` may be declared — LLM-filled, never overwritten by engineering) |
+| 2 | schema.json is valid JSON and properties contains no `__jarvis_metrics__` |
 | 3 | the `__REPORT_DATA__` literal appears **exactly once** in template.html (string count, comments included), in a JS expression position |
+
+### New Authoring Red Lines (distinct from current platform load checks)
+
+- Schema properties declares neither `metrics` nor `__jarvis_metrics__`; either declaration is new-spec FAIL.
+- Embedded templates contain no metrics.jsonl; named consumers exactly match `required_execution: true` skill metric_name. These authoring FAILs are not claims that the current platform refuses to load the package.
 
 ### Soft Constraints (unchecked at load; rely on the validator and discipline — violation means runtime blanks/errors)
 
 | # | Constraint | Consequence of violation |
 |---|------|----------|
-| 1 | every `data.field` read by JS is declared in schema properties (or is an engineering key: `__jarvis_metrics__` / `metrics` when undeclared) | undefined at render |
-| 2 | `<jarvis-metric name>` references must be defined in metrics.jsonl | placeholder card shown |
-| 3 | every metrics.jsonl line is valid JSON with a unique name | invalid lines skipped; duplicates keep the first |
+| 1 | every `data.field` read by JS is declared in schema properties (or is the engineering-injected namespace `__jarvis_metrics__`) | undefined at render |
+| 2 | skill-backed `<jarvis-metric name>` matches required-execution metric_name; standalone legacy references match metrics.jsonl | placeholder card if result missing |
+| 3 | standalone legacy metrics.jsonl lines are valid JSON with unique names; embedded templates forbid the file | legacy invalid lines skipped; duplicates keep the first |
 | 4 | fill_guide.md covers all schema fields | fill quality uncontrolled |
-| 5 | `$read` appears only in fields marked `x-direct-read-allowed`, with source pointing into the artifact list | the field is rejected; falls back to hand-filling |
+| 5 | `$read` appears only in fields marked `x-direct-read-allowed`, with source pointing into the artifact list | field rejected; repair source/shape (no full-detail hand-fill fallback) |
 
 ### Common Pitfalls
 
 - **Writing `__REPORT_DATA__` inside a comment**: load is rejected by string count. Always refer to it by an alias ("the injection placeholder") in documentation.
 - **Charts initialized too early**: the container hasn't laid out yet, width is 0, charts can't draw. Initialize uniformly after `window load`.
 - **Metric column names as contract**: JS reads by column alias (e.g. `o["claims"]`); changing the SQL alias silently breaks the data. When changing SQL, sweep the JS too. **Direct-read likewise**: changing source-file column names requires synchronizing column_map and the fill_guide mapping (see the section 5 iteration discipline).
-- **Direct-read source shape drift**: if the skill package changes a direct-read source from wide to long (or renames columns, or changes row granularity), column_map breaks and the field silently degrades to hand-filling with no template-side error. Source-format changes must follow the section 5 iteration discipline.
+- **Direct-read source shape drift**: if the skill package changes a direct-read source from wide to long (or renames columns, or changes row granularity), column_map breaks and the direct-read field is rejected; any legacy hand-fill fallback may hide the drift but is forbidden for full-detail or large tables. Source-format changes must follow section 5 iteration discipline.
 - **An LLM field swallowing a whole HTML block**: schema field values should be text/structured data; lightweight emphasis like `<strong>` is allowed; having the LLM emit whole HTML structures is forbidden.
 - **`{{current_time}}`**: replaced at runtime with the current time; never hard-code a generation time in the template.
 - **Injection escaping**: the system automatically escapes `</` → `<\/` and U+2028/U+2029; template authors need not handle it — the safety of data containing `</script>` depends on the bridge sitting in a JS expression position.
@@ -441,7 +443,7 @@ The structural validator can only check "will it load"; it cannot catch semantic
 ### 9.1 SQL semantics unification
 
 - All metrics on the same fact table must share identical WHERE filter semantics (especially time cutoffs). Classic failure: a distribution metric carries `date<='{cutoff}'` while the total metric doesn't — the moment the database has data past the cutoff, the KPI card and the distribution chart total disagree. **List every metric's WHERE clause side by side and compare**;
-- metrics direct output is a second channel independent of the analysis chain and must also be cross-checked against the skill package's analysis outputs — when the same metric appears both as a metric and in analysis conclusions, both WHERE clauses must match;
+- skill metric consumers must use the required-execution DATA result whose semantics match the objective/gate; no independent report SQL is allowed in embedded templates. Only standalone legacy metrics.jsonl is a second channel: compare its WHERE semantics with available analysis outputs;
 - stock-type metrics (sales, installed base) missing a time filter may be intentional; confirm with the user and note the semantics in the metric description;
 - check CASE WHEN branch by branch for dead branches (earlier conditions already intercept; later branches never fire).
 
@@ -449,8 +451,8 @@ The structural validator can only check "will it load"; it cannot catch semantic
 
 - when the same metric appears in KPI cards, tables, and LLM copy, independent retrieval per location is forbidden;
 - core counts in LLM copy prefer the 6.5 placeholder mechanism, upgrading the soft prompt constraint to a render-time physical guarantee;
-- when a chart and a table show the same dimension they must be **same-source, same-order** (consume the same array, same sort); dual tracks like the chart reading a metric while the table reads an LLM field are forbidden;
-- direct-read fields are inherently physically same-source (data injected once by the program); the same number going through direct-read in one place and a metric in another is the dual track — forbidden.
+- when a chart and a table show the same dimension they must be **same-source, same-order** (consume the same array, same sort); the chart reading a metric while the table independently hand-fills/recounts the data is forbidden; a resolved cell field and JS may share the same required DATA result;
+- `$read cell:DATA-<metric_name>` and `M["original metric name"]` may coexist when they consume the **same required-execution DATA result** with identical filters/granularity; they are not inherently dual tracks. Independent SQL, unrelated file results, or LLM recounting of that same number are forbidden dual tracks. Objective file direct-read should be reused consistently wherever that number appears;
 
 ### 9.3 Granularity and copy consistency
 
@@ -475,7 +477,7 @@ The sample is what the LLM imitates; errors in the sample get amplified through 
 
 ### 9.7 Direct-read contract cross-check (when direct-read markers exist)
 
-- three-way check per direct-read field: the source file declared in fill_guide ↔ the orient / column_map marked in schema ↔ the objective gate's deliverables declaration — the source column-name set against the column_map key set (and identically-named direct fields) verbatim; row granularity and shape (wide/long) consistent with the orient output structure;
+- file fields: fill_guide source file ↔ schema orient/column_map ↔ objective gate deliverables, checking exact columns, granularity and shape. Cell fields: same-line `Direct read: cell:DATA-<metric_name>` ↔ schema marker/shape ↔ required-execution manual and its DATA columns; exact original name under R1, not deliverables file lookup;
 - row-count reconciliation: the gate's expected rows vs the template's display need (e.g. the report needs 12 months, so the source file must have exactly 12 rows), and ≤ 1000 rows;
 - fragile types: leading zeros, `N/A`, thousands-separator numbers — confirm the on-disk source format won't trigger type misjudgment at read time.
 

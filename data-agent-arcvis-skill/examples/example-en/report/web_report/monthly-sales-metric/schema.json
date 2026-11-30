@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Monthly Sales Metric Direct-Read Report Data",
+  "type": "object",
+  "properties": {
+    "report_month": {
+      "type": "string",
+      "pattern": "^[0-9]{6}$",
+      "description": "Reporting month, yyyyMM, matching the required metric's month parameter"
+    },
+    "sales_rows": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "description": "Output {\"$read\":{\"source\":\"cell:DATA-Monthly Sales Volume\",\"orient\":\"records\",\"column_map\":{\"monthly_sales\":\"monthly_sales\"}}}; the structure below describes the resolved result, not manually filled numbers",
+      "items": {
+        "type": "object",
+        "properties": {
+          "monthly_sales": {"type": "number", "description": "Reporting-month sales across all channels and tracks (copies)"}
+        },
+        "required": ["monthly_sales"],
+        "additionalProperties": false
+      },
+      "x-direct-read-allowed": {
+        "orient": "records",
+        "column_map": {"monthly_sales": "monthly_sales"}
+      }
+    }
+  },
+  "required": ["report_month", "sales_rows"],
+  "additionalProperties": false
+}

@@ -31,6 +31,13 @@ gates:
     check: |-
       换渠道粒度汇总时先聚合分子、分母再相除，禁止对销量占比或达成率本身 SUM/AVG。
       仅当本目标涉及跨粒度汇总时适用。
+  - id: G5
+    type: table
+    title: 当月销量 DATA 结果
+    check: |-
+      [METRIC-001] 必须执行，按报告月取全渠道、全部曲目的当月销量，不增加渠道或曲目筛选。
+      DATA-当月销量 结果为 1 行 × 1 列，列名固定为 当月销量，数值与 渠道销量分布.csv 的销量列合计一致。
+      网页模板 monthly-sales-metric 通过 cell:DATA-当月销量 读取此结果，不另写报告 SQL。
 metrics_deps:
   - id: METRIC-001
     usage: |-
