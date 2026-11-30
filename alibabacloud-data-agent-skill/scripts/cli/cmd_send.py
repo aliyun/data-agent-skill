@@ -46,8 +46,9 @@ def _print_send_result(resp: dict) -> bool:
     data = resp.get("data") or {}
     if data.get("messageId"):
         print(f"  Message ID: {data['messageId']}")
-    if data.get("status"):
-        print(f"  Acceptance: {data['status']}")
+    acceptance = {"success": "SENT", "pending": "PENDING"}.get(data.get("message"))
+    if acceptance:
+        print(f"  Acceptance: {acceptance}")
     return True
 
 
