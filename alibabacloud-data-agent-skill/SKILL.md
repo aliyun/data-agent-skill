@@ -78,13 +78,15 @@ pip install -r scripts/requirements.txt
 
 ## Configure Credentials
 
-This Skill supports three authentication modes: Alibaba Cloud default credential chain (recommended), API_KEY, or a plain credentials file.
+Prefer the Alibaba Cloud SDK default credential chain for normal AK/STS analysis. The request client also supports API Key, a selected credentials-file profile, or operator-configured custom Headers. Selection priority is custom Headers → API Key → file AK/SK → SDK default chain; the channels are not feature-equivalent. See [CREDENTIALS.md](references/CREDENTIALS.md) for routing, file selection and current streaming/discovery limitations.
 
 ### Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `DATA_AGENT_API_KEY` | API Key authentication (file analysis scenarios) | — |
+| `DATA_AGENT_API_KEY` | API Key for supported Data Agent actions; not equivalent to SDK/DMS access | — |
+| `DATA_AGENT_CUSTOM_HEADERS` | JSON object of custom authentication Headers; requires per-action routing | — |
+| `DATA_AGENT_ACTION_ENDPOINTS` | JSON object mapping exact API Action names to full URLs | — |
 | `DATA_AGENT_CREDENTIALS_FILE` | Plain credentials file path (multi-account) | `~/.data-agent-credentials.json` |
 | `DATA_AGENT_CREDENTIALS_ENV` | Credentials-file environment selector | `default` |
 | `DATA_AGENT_CREDENTIALS_PROFILE` | Credentials-file profile selector | `default` |
@@ -109,7 +111,7 @@ The Skill uses Alibaba Cloud SDK's default credential chain to automatically obt
 
 See [Alibaba Cloud Credential Chain Documentation](https://help.aliyun.com/document_detail/378659.html)
 
-### Option 2: API_KEY Authentication (File Analysis Only)
+### Option 2: API_KEY Authentication
 
 ```bash
 export DATA_AGENT_API_KEY=your-api-key
@@ -126,7 +128,7 @@ export DATA_AGENT_CREDENTIALS_ENV=pre          # optional environment selector
 export DATA_AGENT_CREDENTIALS_PROFILE=main     # optional profile selector
 ```
 
-The file groups AK/SK pairs by environment and nickname; when both selectors are left unset and the file is unambiguous, the single candidate is auto-selected. Entries may also carry an `api_key` field, which takes precedence for that profile. See [CREDENTIALS.md](references/CREDENTIALS.md) for the full format and resolution rules.
+The file groups profiles by environment and nickname. A profile can provide file AK/SK, `api_key`, or `custom_headers` plus per-action routes. Missing selectors whose value is `default` can auto-select a single candidate; other missing or ambiguous selections fail. Custom Headers take precedence over API Key, then file AK/SK. See [CREDENTIALS.md](references/CREDENTIALS.md) for the complete format, routing and compatibility limits.
 
 ### Permission Requirements
 
@@ -165,7 +167,7 @@ python3 scripts/data_agent_cli.py <command> [options]
 | `db` | Start a database analysis session (auto / lite / pro / ultra); prints the session ID for `status` / `attach` follow-ups |
 | `file` | Upload a local file (or use `--file-id`) and analyze it; prints the session ID for `status` / `attach` follow-ups |
 | `upload` | Upload a local file and print its file ID (no session created) |
-| `send` | Send a single message — create a session (ID printed for follow-ups) or reuse one with `--session-id`; supports `--session-mode`, report requests and permission-controlled queries |
+| `send` | Send a single message — create or reuse a session; supports `--session-mode`, new-session `--work-mode`, report requests and permission-controlled queries |
 | `legacy-send` | Variant of `send` that can set `--title`; avoid unless a session title is really needed |
 | `attach` | Re-enter an existing session: follow-ups, plan confirmation, live progress, checkpoint resume |
 | `status` | Read-only session status query — status / title / mode; WAIT_INPUT sessions get the attach confirmation guidance |
@@ -197,9 +199,13 @@ Common options: `--region` (default `DATA_AGENT_REGION` or `cn-hangzhou`), `--en
 ## Session Modes
 
 - **auto** (default): Backend intelligent decision — automatically selects the best mode based on query complexity
-- **lite**: Quick query mode, sub-second response, suitable for quick Q&A and simple SQL queries
+- **lite**: Quick Q&A and simple SQL queries; latency depends on the query and service load, not a sub-second guarantee
 - **pro**: Deep analysis, takes 5-40 minutes, requires spawning a sub-agent for async execution or using --async-run parameter
 - **ultra**: Most thorough analysis with multi-dimensional insights, follows the same plan-confirmation flow as pro
+
+### Interaction Mode
+
+`send` and `legacy-send` accept `--work-mode analysis|chat` for **new sessions only**. It is independent of `--session-mode`, defaults to omission (backend default), and has no environment-variable override. Combining it with `--session-id` is rejected before sending; `db/file/attach` do not expose this option. Use `chat` for more clarification and back-and-forth conversation, not as another quality tier. Plan and web-report approval rules remain unchanged.
 
 ### End-to-End Regression Reference (v1.8.4 verified)
 

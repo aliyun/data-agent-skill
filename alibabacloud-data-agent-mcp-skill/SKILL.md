@@ -12,7 +12,7 @@ metadata:
 
 Use the already registered `data-agent` MCP server. Installing this skill supplies instructions, not a running server or tool registration. Expect 19 `data_agent_*` tools with the gateway off, 28 with `agent_gateway.enabled=true` (9 gateway tools), or 30 with `agent_gateway.data_sources_enabled=true` too (11 gateway tools), before host filtering. Both flags default to `false`; the P2b flag requires `enabled=true`. Keep P2a under the base switch; the original six contracts are unchanged.
 
-Treat prior P2a/P2b automated/cloud checks as **historical pre-remediation evidence only**. Security remediation is implemented locally; deployment and real-cloud release gates remain unverified. Keep real JWT-platform, differential-role and least-privilege acceptance pending. Do not infer production isolation from tool visibility, HTTP 200, equal role results or AssumeRole success; load [release gates](references/INSTALLATION.md#post-remediation-release-gate--not-yet-verified) for acceptance questions.
+Keep historical gateway checks separate from current analysis validation. Local regressions and bounded real-cloud multi-access analysis have been exercised, but real JWT-platform, credential-lifecycle, differential-role and least-privilege acceptance remain deployment-specific. Do not infer production isolation from tool visibility, HTTP 200, equal role results or AssumeRole success; load the [release checklist](references/INSTALLATION.md#release-checklist) for acceptance questions.
 
 ## Mandatory Rules
 
@@ -40,17 +40,21 @@ Treat prior P2a/P2b automated/cloud checks as **historical pre-remediation evide
 
 Keep setup/install separate from runtime task execution; do not create a new skill or install anything to bypass missing tools.
 
-- [references/INSTALLATION.md](references/INSTALLATION.md): Go 1.26.10 minimum, retained SDK default chain, per-request token/identity, shared versus scoped mappings, secret-file ownership, exact HTTP limits, identity-v2 migration and release gates.
-- [README.md](README.md): human deployment and dacli verification (`--config` reads the platform token, never issues a JWT; `--jwt` / `AILY_JWT` for JWT identity; Streamable HTTP only).
+- [references/INSTALLATION.md](references/INSTALLATION.md): build requirements, SDK credentials, complete legacy/multi-access configurations, client registration, secret files, HTTP limits and history boundaries.
+- [README.md](README.md): human-facing entry point and verification workflow; dacli uses fixed Aily headers over Streamable HTTP and reads only legacy `identity.auth_token` with `--config`.
 - [references/ram-policies.md](references/ram-policies.md): API versus data permissions and pending real authorization evidence.
 
-Require platform-token validation on **every** remote tool and protocol request. Keep the token only with trusted upstreams, never end users. Apply these identity rules without introducing a compatibility switch:
+Require platform-token validation on **every** remote tool and protocol request. Keep the token only with trusted upstreams, never end users. Configuration is an operator concern, not a tool argument: legacy single access uses `identity.auth_token` with `groups/default`; multi-access uses per-party `identity.agents` credentials and a shared `identity.default_role`. Never mix these modes or change them to bypass a denial.
+
+The following mapping rules apply to **legacy single access**:
 
 - With `jwt.enabled=true`, allow trusted Header user/email only when the JWT header is **completely absent** and mappings are shared. Reject a present empty/invalid/expired JWT without downgrade; use a valid HS256/exp JWT's identity and ignore simultaneous plain user/email headers. With `jwt.enabled=false`, reject any JWT header, even empty.
 - Keep all `groups`/`default` mappings consistently shared (both tenant/agent fields omitted/empty) or explicitly scoped (both exact nonempty values). Shared mappings accept trusted Header identity and valid JWTs lacking `tenant_id` or `agent_id`; scoped mappings require complete matching signed JWT scope and cannot match Header identity. Reject mixed/partial/wildcard mapping scopes.
 - Require the Header upstream to authenticate callers, overwrite self-reported identity headers and ensure namespace-wide ID uniqueness; restrict server access to trusted upstreams. Do not automatically retry rejected JWTs by removing them or switching identity/global credentials.
 - Allow a missing Header `session_name_claim` value to fall back to user_id/email. Require an explicitly selected non-default JWT claim to exist; only default user_id can fall back to email. Treat RoleSessionName as attribution, not authorization.
 - Preserve `principal-v2` namespace/`auth_mode`/scope/typed-subject isolation for protocol sessions, tenant caches and history, including shared mappings. Do not merge Header/JWT history or migrate v1 automatically; do not allow anonymous/global-AK fallback.
+
+For **multi-access**, each party selects its token/JWT headers and raw/Bearer format. Only the selected party's JWT keys are used. A wholly absent JWT permits trusted Header identity unless that party sets `jwt.required_claims`; present invalid JWTs never downgrade. All accepted users share `identity.default_role`, with no user whitelist or per-user role binding. Preserve `principal-v3` isolation including the access-party ID; do not import v2 history automatically. Root `workspace_id/custom_agent_id/mode` are shared business defaults, not access-control rules.
 
 Keep stdio local-only; do not claim same-role users or local owner markers provide cloud row isolation. Never self-migrate history, claim unowned directories or modify real secrets/permissions/deployments; refer these to the administrator and linked setup requirements. The independent Python CLI remains separate.
 
@@ -145,7 +149,7 @@ data_agent_create_session(
   query,                                          # required
   database_id?, db_name?, tables?,                 # database session
   file_id?, file_name?,                            # file session, from callback
-  mode="auto|lite|pro|ultra",                       # default: auto DB / pro file
+  mode="auto|lite|pro|ultra",                       # omit to use configured/tool defaults
   work_mode="ANALYSIS|CHAT",                       # optional; CHAT for more interaction
   plan_mode="force|disable",                       # optional; pro/ultra only
   auto_confirm=true,                              # plan/SQL only, never web report
@@ -154,6 +158,8 @@ data_agent_create_session(
 )
 → {session_id, status, mode, auto_confirm}
 ```
+
+Explicit `mode` overrides legacy group/default settings, then root `mode`, then the built-in fallback (auto for database, pro for file). `work_mode` is independent and applies only to the first message of a new session.
 
 When supplying a data source, use exactly one of `database_id` and `file_id`; omit both when the selected/configured custom agent supplies its own data source. Map fresh workspace rows as specified in Mandatory Rules. Raw DMS search may return `instance_id=0`; using it can cause `Specified parameter InstanceId is not valid` or `database_None_<db>`.
 
@@ -182,10 +188,10 @@ Use only for a one-shot user-requested check or when wait_result is unavailable.
 
 | Tool | Parameters | Behavior |
 |---|---|---|
-| `data_agent_watch_session` | `session_id`, `agent_id?`, `workspace_id?`, `mode?`, `auto_confirm=true` | Attach monitoring to an existing remote/Console session; returns `{ok, session_id, status}` |
+| `data_agent_watch_session` | `session_id`, `agent_id?`, `workspace_id?`, `mode?`, `auto_confirm=true` | Attach monitoring to an existing remote/Console session; returns session identity, status, mode and progress fields |
 | `data_agent_send` | `session_id`, `message` | Send confirmations, human input or follow-up; returns `{ok, status}`; revives completed sessions from persisted state |
 | `data_agent_result` | `session_id` | Text JSON `{status, conclusions, artifacts, images, confirmations, recommended_questions, error_message}`, followed by chart ImageContent blocks |
-| `data_agent_list_sessions` | `include_history=false` | List locally managed sessions; include persisted completed/error sessions when true, active first |
+| `data_agent_list_sessions` | `include_history=false`, `include_remote=false`, `workspace_id?` | List local sessions; history adds persisted completed/error sessions; remote listing queries the cloud identity's visible scope, not a local-isolation guarantee |
 | `data_agent_stop_session` | `session_id` | Stop local monitoring and release resources; returns `{ok}`; does not cancel or permanently delete the remote session |
 
 Keep the existing session for follow-up questions on the same data, including lite sessions. Use `data_agent_watch_session` when attaching an existing remote session rather than inventing a CLI attach command.
@@ -236,7 +242,7 @@ If the database is absent from the workspace:
 
 ```text
 search_dms_databases(search_key) → list_tables(database_id=<DMS ID>)
-→ import_database(database_id=<DMS ID>, tables=<exact comma-separated names>)
+→ import_database(database_id=<DMS ID>, tables=<exact comma-separated names>, workspace_id=<target>)
 → list_imported_tables(database_id=<DMS ID>, workspace_id=<target>)
 → list_workspace_databases(workspace_id=<target>) → create_session(<fresh row>)
 ```
@@ -327,5 +333,5 @@ Treat these as historical release notes, not current runtime capability declarat
 
 - **v3.1.0** — Replaced server-local file upload with caller OSS signature + callback; 19 Data Agent tools at that release.
 - **v3.0.0** — Added auto/lite/pro/ultra modes, plan_mode, identity group/default mapping, per-user session storage, follow-ups and YAML/.env configuration.
-- **v2.x** — Added discovery/import, workspaces, files and event-driven waits. API Key authentication was a historical feature and is now removed from the Go Server.
+- **v2.x** — Added discovery/import, workspaces, files and event-driven waits. Legacy API Key authentication remains local-stdio-only; it cannot be combined with remote identity or the metadata gateway.
 - **v2.0.0** — Introduced the Go MCP Server and background session monitoring.

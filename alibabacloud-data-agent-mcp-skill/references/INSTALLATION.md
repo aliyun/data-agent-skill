@@ -102,7 +102,20 @@ identity:
     role_arn: "acs:ram::<account-id>:role/<default-role>"
 ```
 
-原 `groups/default`、JWT、`aily` / `shared_secret` 别名及原环境变量继续兼容。组内业务默认值仍优先于根级默认值；原 JWT 映射保持“全部无作用域”或“全部配置精确 tenant_id/agent_id”的规则，不能混用。
+原 `groups/default`、JWT、`aily` / `shared_secret` 别名及原环境变量继续兼容。组内业务默认值仍优先于根级默认值；这些默认值不是权限限制。
+
+| 单接入字段 | 规则 |
+| --- | --- |
+| `auth_token` | 每次请求校验；环境变量覆盖顺序为 `IDENTITY_AUTH_TOKEN` > `IDENTITY_SHARED_SECRET` > `AILY_SHARED_SECRET` > 文件配置 |
+| `headers.token/user/email` | 省略分别使用 `x-aily-token/user/email` |
+| `jwt.enabled/secret/secrets/header` | HS256；默认 Header `x-aily-jwt`，接收无 Bearer 前缀的 token；`IDENTITY_JWT_SECRET` 覆盖单密钥，`IDENTITY_JWT_SECRETS` 追加轮换密钥 |
+| `groups.<name>` | `users` 按已验证的用户 ID／邮箱匹配；携带 `role_arn` 及可选 `workspace_id/custom_agent_id/mode`；多个组匹配会拒绝 |
+| `default` | 可选，供未命名匹配的已验证用户使用；没有匹配或默认角色时拒绝 |
+| 映射的 `tenant_id/agent_id` | 所有 groups/default 必须全部无作用域，或全部提供精确非空二元组；后者要求匹配的 JWT，不能使用 Header 身份；拒绝混用、部分配置和通配符 |
+| `session_name_claim` | 默认 `user_id`；还可选 `email/enterprise_email/employee_no/tenant_id/agent_id`，只影响 STS 审计，不决定角色 |
+| `session_name_prefix` | 省略使用 `aily`，显式空值无前缀；`IDENTITY_SESSION_NAME_PREFIX` 可覆盖，空值有意义 |
+
+启用 JWT 后，完全缺失 JWT Header 时，无作用域映射仍允许可信 Header；存在但为空、无效或过期的 JWT 不降级，有效 JWT 优先于普通身份 Header。JWT 关闭时拒绝 JWT Header。Header 路径缺少审计 claim 时可回退用户 ID／邮箱；JWT 路径显式选择的非默认 claim 必须存在，只有默认 user_id 可回退 email。额外签名密钥在同一个接入域内具有同等权限，不提供独立签名方隔离。
 
 启用多接入时，应**整体替换旧 identity 段**，不能混入旧的 auth_token、headers、jwt、groups/default 或 identity 级审计字段；移除旧 `IDENTITY_AUTH_TOKEN / IDENTITY_SHARED_SECRET / AILY_SHARED_SECRET / IDENTITY_JWT_SECRET / IDENTITY_JWT_SECRETS` 非空环境变量，以及任何已设置的 `IDENTITY_SESSION_NAME_PREFIX`。不要把旧用户白名单或多角色配置自动折叠成共享角色，这会改变授权范围。
 
@@ -112,7 +125,7 @@ identity:
 <a id="option-1-streamable-http-recommended"></a>
 ## 4. 启动服务并注册客户端
 
-配置加载顺序为进程环境 > `.env` > YAML > 默认值。未显式指定时，YAML 查找当前目录、`~/.data-agent/config.yaml`、旧 `config.json`；`.env` 只查当前目录。建议明确路径，不依赖客户端或服务管理器的工作目录：
+对支持环境覆盖的字段，配置加载顺序为进程环境 > `.env` > YAML/JSON > 默认值。未显式指定时，配置依次查找 `./config.yaml`、`~/.data-agent/config.yaml`、`~/.data-agent/config.json`；`.env` 只查当前目录。建议明确路径，不依赖客户端或服务管理器的工作目录：
 
 ```bash
 export DATA_AGENT_CONFIG=/opt/data-agent/config.yaml
@@ -170,7 +183,7 @@ claude mcp add --scope user \
 /absolute/path/to/dacli --url http://127.0.0.1:61026/mcp tools
 ```
 
-`dacli --config` 仅读取旧单接入 YAML 的 identity.auth_token，不加载服务端 `.env` 或签发 JWT；门户 Bearer 示例应使用上面的兼容 MCP 客户端。
+`dacli --config` 仅读取旧单接入 YAML/JSON 的 `identity.auth_token`，不合并 `aily/shared_secret` 别名、不加载服务端 `.env` 或签发 JWT；多接入不通过它选择 token，门户 Bearer 示例应使用上面的兼容 MCP 客户端。
 
 | 现象 | 优先检查 |
 | --- | --- |
@@ -218,8 +231,11 @@ claude mcp add --scope user \
 `identity.max_tenants` 默认 128，包含所有接入方的缓存 Tenant 与初始化预约，不因关闭协议会话释放，也不按接入方倍增。客户端/代理超时应大于服务等待上限（默认 55 秒，可用 `DATA_AGENT_WAIT_CAP` 调整）；连接中断或 DELETE 不保证远端分析已取消，未知发送结果不得自动重放。
 
 <a id="post-remediation-release-gate--not-yet-verified"></a>
+<a id="release-checklist"></a>
 ### 上线前确认
 
-本次多接入功能已通过本地测试、相关包 race、静态检查和独立进程烟测；**这不等于生产验收**。部署前仍须验证实际客户端的全方法鉴权与 JWT 续期、SDK/STS 凭证生命周期、适用的允许/拒绝资源边界及原分析流程。未完成适用验收前不要宣称生产权限隔离成立，必要时保持可选网关关闭。
+2026-12 的多接入回归已覆盖本地全量测试／race／vet、HTTP/SSE/stdio 主程序链路、旧配置与历史兼容，以及真实双接入 `pro` 报告和 `lite` 查询；这些结果只适用于当次构建与授权测试范围。**业务结果还需独立核对，链路通过不等于内容全部正确或生产验收。**
+
+部署前仍须验证实际客户端的全方法鉴权与 JWT 续期、SDK/STS 凭证生命周期、适用的允许／拒绝资源边界及原分析流程。本地 API Key 真实云端认证、不同角色的差异权限、实际平台渲染等不能由同角色双接入测试代替；未完成适用验收前不要宣称生产权限隔离成立，必要时保持可选网关关闭。
 
 源码维护者应针对实际发布制品执行 `go test ./...`、`go test -race ./...`、`go vet ./...`、`go mod verify`、`govulncheck ./...`，核实 `go version -m`，并对 Server、dacli 及各平台二进制执行 `govulncheck -mode=binary` 和适用的有界 fuzz 检查；保留结果，不能用历史云端成功或旧二进制代替本次验收。

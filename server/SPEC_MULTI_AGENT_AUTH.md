@@ -1,6 +1,6 @@
 # MCP Server 多智能体接入鉴权 Spec
 
-状态：已实现，本地回归、竞态检查和独立服务烟测通过；未进行真实云端部署或权限验收。
+状态：已实现；已完成本地回归、竞态检查、兼容性验证及有界的真实双接入 pro/lite 分析。尚不代表生产部署、真实 JWT 平台续期或差异角色权限验收，详见第 13 节及[上线前检查](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#release-checklist)。
 
 ## 1. 目标与术语
 
@@ -451,11 +451,11 @@ X-Portal-Email: <finance-user-email>
 5. **参数行为**：工具显式参数可覆盖根级默认值；根级 mode 是新增可选字段，未配置时保留文件分析 pro、其他 auto 的现有默认行为。
 6. **运维与边界**：每个接入方一个有效平台 token，配置变更重启生效；暂不做动态管理、双 token 轮换、任意 Header 转换或云端 ACL 扩展。
 
-## 13. 本次验证记录
+## 13. 验证记录与边界（2026-12）
 
-- `go build ./...`、`go test ./...`、`go vet ./...` 通过。
-- `go test -race ./internal/config ./internal/tenant ./internal/mcp` 通过。
-- 新增 config、tenant、MCP 传输多接入测试，以及根级 mode 和普通工具/Gateway 审计归因回归测试；保留原单接入测试。
-- 使用临时配置、合成凭证启动实际服务，验证两套 token、不同 Header/Bearer、initialize、tools/list、非法凭证与额外凭证拒绝、跨接入方会话隔离及正常关闭。
-- 文档中的 10 个 YAML 示例通过解析及新旧模式边界检查。
-- 测试使用 mock/httptest，不调用真实云 API；烟测临时服务和文件已清理，真实配置、密钥和部署未修改。
+- 本地执行 `go build ./...`、无缓存 `go test ./...`、全模块 `go test -race ./...`、`go vet ./...` 通过。
+- 配置／身份／传输回归覆盖多 token、不同 Header、raw/Bearer、JWT 密钥与声明边界、根级默认值、审计日志和全局限额；保留原单接入行为，补测数字组名、null mode、环境优先级和旧客户端边界。
+- `installation_e2e_test.go` 直接读取安装指南中的两份 YAML，使用合成凭证、本地 TLS 上游及真实 main 子进程，验证 HTTP/SSE/stdio、SDK 签名与 AssumeRole、创建→等待→立即读取结果和 v2 历史重启读取；重复端到端和 race 检查通过。此测试本身不调用真实云端。
+- 另行在已授权数据源上，通过临时配置和新构建的真实 MCP 服务执行两套 token/Header 的 pro 分析，两会话均完成、分别确认网页报告并下载产物；lite 查询也返回具体数据，显式 lite 覆盖根级 pro。双向协议会话串用被拒绝，各接入方仅列出自己的本地历史，跨接入方结果读取失败。
+- 实测使用共享 RAM 角色，证明的是调用链路、参数和本地隔离；不证明云端逐用户／行级／差异角色权限。报告内容抽查存在统计表述问题，链路通过不能作为全部分析结论正确的证据。
+- 原配置和云权限未修改，临时凭证副本与服务已清理；真实会话及受控证据另行保存，不将真实资源 ID、token 或签名下载链接写入仓库。每次发布仍需按目标制品和部署环境重新完成适用验收。

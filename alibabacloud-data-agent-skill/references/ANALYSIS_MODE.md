@@ -5,9 +5,15 @@
 | Mode | Features | Duration | Report |
 |------|----------|----------|--------|
 | `auto` (default) | Backend intelligent decision — automatically selects the best mode based on query complexity | varies | auto |
-| `lite` | Quick query mode, sub-second response, suitable for quick Q&A and simple SQL queries | 30 sec - 2 min | ❌ |
+| `lite` | Quick Q&A and simple SQL queries; latency depends on query and service load | 30 sec - 2 min | ❌ |
 | `pro` | Deep analysis with planning, multi-step reasoning, and report generation | 5-15 min | ✅ |
 | `ultra` | Most thorough analysis with multi-dimensional insights; follows the same plan-confirmation flow as pro | 20-40 min | ✅ |
+
+Durations above are guidance, not latency guarantees; generating downloadable reports requires an explicit request and the applicable confirmations.
+
+## Interaction Mode
+
+`send/legacy-send --work-mode analysis|chat` selects the interaction style for a new session, independently of the depth tier. Omission preserves the backend default; it has no environment-variable override. It cannot be combined with `--session-id`, and `db/file/attach` do not expose the flag. `chat` does not bypass plan or report confirmation.
 
 ## Plan Mode
 

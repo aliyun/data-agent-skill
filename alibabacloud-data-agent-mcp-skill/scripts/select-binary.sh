@@ -46,5 +46,5 @@ echo "Build it from the server project and place it in one of:" >&2
 echo "  - \$DATA_AGENT_SERVER_BIN (explicit path)" >&2
 echo "  - ${SKILL_BIN_DIR}/" >&2
 echo "  - ${REPO_BIN_DIR}/ (monorepo development)" >&2
-echo "Build: cd <repo>/server && make build   (Go 1.23+, see references/INSTALLATION.md)" >&2
+echo "Build: cd <repo>/server && make build   (Go 1.26.10+, see references/INSTALLATION.md)" >&2
 exit 1
