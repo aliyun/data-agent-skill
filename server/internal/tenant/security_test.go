@@ -297,7 +297,7 @@ func TestOwnerLayoutAndLegacyIsolation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacy, "legacy-state"), []byte("old history"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	root, dir, err := openTenantRoot(base, id)
+	root, dir, err := openTenantRoot(base, id, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestOwnerLayoutAndLegacyIsolation(t *testing.T) {
 		t.Fatal("legacy history read")
 	}
 	root.Close()
-	again, _, err := openTenantRoot(base, id)
+	again, _, err := openTenantRoot(base, id, 2)
 	if err != nil {
 		t.Fatal("owner reopen failed", err)
 	}
@@ -329,12 +329,12 @@ func TestOwnerLayoutAndLegacyIsolation(t *testing.T) {
 
 func TestPinnedTenantRootsSurviveDirectoryReplacementWithoutEscape(t *testing.T) {
 	base := t.TempDir()
-	a, dirA, err := openTenantRoot(base, strings.Repeat("a", 64))
+	a, dirA, err := openTenantRoot(base, strings.Repeat("a", 64), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, dirB, err := openTenantRoot(base, strings.Repeat("b", 64))
+	b, dirB, err := openTenantRoot(base, strings.Repeat("b", 64), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestPinnedTenantRootsSurviveDirectoryReplacementWithoutEscape(t *testing.T)
 	if _, err := a.Open("../" + strings.Repeat("b", 64) + "/synthetic"); err == nil {
 		t.Fatal("root escaped to other principal")
 	}
-	if replacement, _, err := openTenantRoot(base, strings.Repeat("a", 64)); err == nil {
+	if replacement, _, err := openTenantRoot(base, strings.Repeat("a", 64), 2); err == nil {
 		replacement.Close()
 		t.Fatal("replacement symlink accepted")
 	}
@@ -417,7 +417,7 @@ func TestOwnerRejectsUnmarkedWrongOwnerAndSymlinks(t *testing.T) {
 			case "owner-directory":
 				os.Mkdir(filepath.Join(dir, "owner.json"), 0700)
 			}
-			root, _, err := openTenantRoot(base, id)
+			root, _, err := openTenantRoot(base, id, 2)
 			if root != nil {
 				root.Close()
 			}
@@ -465,7 +465,7 @@ func TestInitializationCoalescesWithoutBlockingOtherPrincipals(t *testing.T) {
 	var calls atomic.Int32
 	r.newProviderFn = func(user, _ string) (credential.Credential, error) {
 		calls.Add(1)
-		if user == "slow" {
+		if user == sessionName(r.cfg.Identity.Prefix(), "slow") {
 			return &gatedProvider{started: started, release: gate}, nil
 		}
 		return fakeProvider{}, nil
@@ -564,7 +564,7 @@ func TestTotalTenantCapacityAndFailureRelease(t *testing.T) {
 	r, _ := identityRegistry(t, config.Identity{Enabled: true, AuthToken: testAuthToken, Default: &config.IdentityGroup{RoleArn: "role"}})
 	r.cfg.Identity.MaxTenants = 2
 	r.newProviderFn = func(user, _ string) (credential.Credential, error) {
-		if user == "fail" {
+		if user == sessionName(r.cfg.Identity.Prefix(), "fail") {
 			return nil, errors.New("synthetic-secret")
 		}
 		return fakeProvider{}, nil

@@ -61,9 +61,7 @@ func newConfiguredHTTPFixture(t *testing.T, kind string, cfg config.Config) *htt
 	registry := tenant.NewRegistry(context.Background(), cfg, nil)
 	t.Cleanup(func() { _ = registry.Close() })
 	f := &httpFixture{s: New(nil, nil, "test"), jwt: cfg.Identity.JWT.Enabled}
-	if f.jwt {
-		f.s.EnableJWTIdentity(cfg.Identity.JWT.Header)
-	}
+	f.s.SetIdentityConfig(cfg.Identity)
 	f.s.SetResolver(func(context.Context) (*session.Manager, *dataagent.Client, SessionDefaults, error) {
 		f.resolves.Add(1)
 		return nil, nil, SessionDefaults{}, errors.New("unexpected resolver")

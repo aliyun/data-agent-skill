@@ -115,9 +115,12 @@ func (i Identity) Prefix() string {
 //  2. Groups: each identity.groups.<name> lists its users and carries its
 //     own role and defaults. Group membership wins over the default.
 type Identity struct {
-	Enabled    bool   `yaml:"enabled"`
-	Namespace  string `yaml:"namespace"`
-	MaxTenants int    `yaml:"max_tenants"`
+	Agents      map[string]IdentityAgent `yaml:"agents"`
+	DefaultRole *DefaultRole             `yaml:"default_role"`
+	agentsSet   bool
+	Enabled     bool   `yaml:"enabled"`
+	Namespace   string `yaml:"namespace"`
+	MaxTenants  int    `yaml:"max_tenants"`
 	// JWT enables verification of the upstream-signed identity token.
 	JWT JWT `yaml:"jwt"`
 	// SessionNameClaim selects which identity field becomes the STS
@@ -207,6 +210,7 @@ type Config struct {
 	// one, mirroring workspace_id. An identity group's custom_agent_id wins
 	// over this, and an explicit tool argument wins over both.
 	CustomAgentID        string       `yaml:"custom_agent_id"`
+	Mode                 string       `yaml:"mode"`
 	SessionsDir          string       `yaml:"sessions_dir"`
 	APIKey               string       `yaml:"api_key"`
 	APIKeyEndpoint       string       `yaml:"api_key_endpoint"`
@@ -287,7 +291,7 @@ func configPath() string {
 	return ""
 }
 
-func decodeConfig(data []byte, cfg *Config) error {
+func configDocument(data []byte) (*yaml.Node, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var documents []*yaml.Node
 	for {
@@ -295,17 +299,32 @@ func decodeConfig(data []byte, cfg *Config) error {
 		if err := decoder.Decode(&doc); err == io.EOF {
 			break
 		} else if err != nil {
-			return errors.New("invalid server configuration YAML")
+			return nil, errors.New("invalid server configuration YAML")
 		}
 		documents = append(documents, &doc)
 	}
 	if len(documents) == 0 {
-		return nil
+		return nil, nil
 	}
 	if len(documents) != 1 {
-		return errors.New("server configuration must contain one YAML document")
+		return nil, errors.New("server configuration must contain one YAML document")
 	}
-	if err := documents[0].Decode(cfg); err != nil {
+	if err := checkYAMLNodes(documents[0], false); err != nil {
+		return nil, err
+	}
+	return documents[0], nil
+}
+
+func decodeConfig(data []byte, cfg *Config) error {
+	doc, err := configDocument(data)
+	if err != nil || doc == nil {
+		return err
+	}
+	if err := doc.Decode(cfg); err != nil {
+		var safe *configYAMLError
+		if errors.As(err, &safe) {
+			return safe.error
+		}
 		// Decoder errors may include raw scalar values, including secrets.
 		return errors.New("invalid server configuration YAML")
 	}
@@ -319,6 +338,13 @@ func LoadAuthToken(path string) (string, error) {
 	}
 	if err != nil {
 		return "", fmt.Errorf("client configuration: %w", errSecretFile)
+	}
+	doc, err := configDocument(data)
+	if err != nil {
+		return "", err
+	}
+	if doc != nil && configHasAgents(doc.Content[0]) {
+		return "", errors.New("client configuration does not support selecting identity.agents; provide an explicit token")
 	}
 	var cfg Config
 	if err := decodeConfig(data, &cfg); err != nil {
@@ -403,27 +429,31 @@ func Load() (Config, string, error) {
 	if v := os.Getenv("DATA_AGENT_SESSIONS_DIR"); v != "" {
 		cfg.SessionsDir = v
 	}
-	if v := os.Getenv("AILY_SHARED_SECRET"); v != "" {
-		cfg.Identity.AuthToken = v
-	}
-	if v := os.Getenv("IDENTITY_SHARED_SECRET"); v != "" {
-		cfg.Identity.AuthToken = v
-	}
-	if v := os.Getenv("IDENTITY_AUTH_TOKEN"); v != "" {
-		cfg.Identity.AuthToken = v
-	}
-	if v := os.Getenv("IDENTITY_JWT_SECRET"); v != "" {
-		cfg.Identity.JWT.Secret = v
-	}
-	// LookupEnv, not Getenv: an explicitly empty value means "no prefix", which
-	// is different from leaving the variable unset.
-	if v, ok := os.LookupEnv("IDENTITY_SESSION_NAME_PREFIX"); ok {
-		cfg.Identity.SessionNamePrefix = ptr(v)
-	}
-	if v := os.Getenv("IDENTITY_JWT_SECRETS"); v != "" {
-		for _, s := range strings.Split(v, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				cfg.Identity.JWT.Secrets = append(cfg.Identity.JWT.Secrets, s)
+	if cfg.Identity.MultiAgent() {
+		if err := cfg.Identity.resolveAgentEnvironment(); err != nil {
+			return cfg, path, err
+		}
+	} else {
+		if v := os.Getenv("AILY_SHARED_SECRET"); v != "" {
+			cfg.Identity.AuthToken = v
+		}
+		if v := os.Getenv("IDENTITY_SHARED_SECRET"); v != "" {
+			cfg.Identity.AuthToken = v
+		}
+		if v := os.Getenv("IDENTITY_AUTH_TOKEN"); v != "" {
+			cfg.Identity.AuthToken = v
+		}
+		if v := os.Getenv("IDENTITY_JWT_SECRET"); v != "" {
+			cfg.Identity.JWT.Secret = v
+		}
+		if v, ok := os.LookupEnv("IDENTITY_SESSION_NAME_PREFIX"); ok {
+			cfg.Identity.SessionNamePrefix = ptr(v)
+		}
+		if v := os.Getenv("IDENTITY_JWT_SECRETS"); v != "" {
+			for _, s := range strings.Split(v, ",") {
+				if s = strings.TrimSpace(s); s != "" {
+					cfg.Identity.JWT.Secrets = append(cfg.Identity.JWT.Secrets, s)
+				}
 			}
 		}
 	}
@@ -577,6 +607,13 @@ func resolveLogPath(path string) (string, error) {
 // Load calls it automatically; call it manually only for hand-built configs
 // (e.g. in tests).
 func (c *Config) ApplyDefaults() {
+	if c.Identity.MultiAgent() {
+		c.Identity.applyAgentDefaults()
+		return
+	}
+	if c.Identity.DefaultRole != nil || c.LegacyIdentity != nil && (c.LegacyIdentity.MultiAgent() || c.LegacyIdentity.DefaultRole != nil) {
+		return
+	}
 	if c.LegacyIdentity != nil && !c.Identity.Enabled {
 		token := c.Identity.AuthToken // env override survives the alias merge
 		c.Identity = *c.LegacyIdentity
@@ -638,6 +675,17 @@ func isValidSessionNameClaim(name string) bool {
 }
 
 func (c *Config) validate() error {
+	switch c.Mode {
+	case "", "auto", "lite", "pro", "ultra":
+	default:
+		return errors.New("invalid mode; select auto, lite, pro or ultra")
+	}
+	if c.LegacyIdentity != nil && (c.Identity.MultiAgent() || c.LegacyIdentity.MultiAgent() || c.LegacyIdentity.DefaultRole != nil) {
+		return errors.New("identity.agents and default_role must not use the legacy aily section")
+	}
+	if !c.Identity.MultiAgent() && c.Identity.DefaultRole != nil {
+		return errors.New("identity.default_role requires identity.agents")
+	}
 	if c.APIKey != "" && (c.Identity.Enabled || c.AgentGateway.Enabled) {
 		return errors.New("identity and agent_gateway require AK/STS credentials; API Key is supported only in local single-identity mode")
 	}
@@ -673,6 +721,9 @@ func (c *Config) validate() error {
 		if g.Endpoint != "dms."+c.Region+".aliyuncs.com" {
 			return errors.New("agent_gateway.endpoint must be the explicit official DMS host for the configured region")
 		}
+	}
+	if c.Identity.MultiAgent() {
+		return c.Identity.validateAgents()
 	}
 	if c.Identity.Enabled {
 		if (c.Identity.Default == nil || c.Identity.Default.RoleArn == "") && len(c.Identity.Groups) == 0 {

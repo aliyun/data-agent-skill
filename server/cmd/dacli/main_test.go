@@ -121,12 +121,20 @@ func TestDacliConfigToken(t *testing.T) {
 	t.Setenv("AILY_JWT", "synthetic-client-jwt")
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
+	aliasPath := filepath.Join(dir, "aily.yaml")
+	jsonPath := filepath.Join(dir, "config.json")
+	jsonAliasPath := filepath.Join(dir, "aily.json")
+	multiPath := filepath.Join(dir, "multi.yaml")
 	emptyPath := filepath.Join(dir, "empty.yaml")
 	invalidPath := filepath.Join(dir, "invalid.yaml")
 	for path, body := range map[string]string{
-		configPath:  "identity: {auth_token: synthetic-file-token, jwt: {secret: synthetic-signing-secret}}\n",
-		emptyPath:   "identity: {}\n",
-		invalidPath: "identity: {auth_token: [synthetic-hidden-value]}\n",
+		configPath:    "identity: {auth_token: synthetic-file-token, jwt: {secret: synthetic-signing-secret}}\n",
+		aliasPath:     "aily: {shared_secret: synthetic-file-token}\n",
+		jsonPath:      `{"identity":{"auth_token":"synthetic-file-token"}}`,
+		jsonAliasPath: `{"aily":{"shared_secret":"synthetic-file-token"}}`,
+		multiPath:     "identity: {agents: {sales: {auth_token: synthetic-hidden-value}}}\n",
+		emptyPath:     "identity: {}\n",
+		invalidPath:   "identity: {auth_token: [synthetic-hidden-value]}\n",
 	} {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -141,6 +149,12 @@ func TestDacliConfigToken(t *testing.T) {
 		wantErr string
 	}{
 		{name: "file", path: configPath, want: "synthetic-file-token"},
+		{name: "server-only YAML aliases", path: aliasPath, wantErr: "identity.auth_token is missing or empty"},
+		{name: "legacy JSON", path: jsonPath, want: "synthetic-file-token"},
+		{name: "server-only JSON aliases", path: jsonAliasPath, wantErr: "identity.auth_token is missing or empty"},
+		{name: "explicit token with legacy aliases", path: aliasPath, env: "synthetic-environment-token", want: "synthetic-environment-token"},
+		{name: "multi requires explicit token", path: multiPath, wantErr: "does not support selecting identity.agents"},
+		{name: "explicit token with multi file", path: multiPath, env: "synthetic-environment-token", want: "synthetic-environment-token"},
 		{name: "environment", path: configPath, env: "synthetic-environment-token", want: "synthetic-environment-token"},
 		{name: "flag", path: configPath, env: "synthetic-environment-token", flag: "synthetic-flag-token", want: "synthetic-flag-token"},
 		{name: "explicit token skips file", path: filepath.Join(dir, "missing.yaml"), env: "synthetic-environment-token", want: "synthetic-environment-token"},

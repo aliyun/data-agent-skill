@@ -72,7 +72,7 @@ func identityRegistry(t *testing.T, id config.Identity) (*Registry, *[]string) {
 	var askedMu sync.Mutex
 	r.newProviderFn = func(sessionValue, roleArn string) (credential.Credential, error) {
 		askedMu.Lock()
-		asked = append(asked, sessionName(cfg.Identity.Prefix(), sessionValue))
+		asked = append(asked, sessionValue)
 		askedMu.Unlock()
 		// A static credential keeps currentCredential from calling STS.
 		return credential.NewCredential(new(credential.Config).

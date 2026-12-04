@@ -64,6 +64,85 @@ func TestStdioTransportUsesConfiguredLogger(t *testing.T) {
 	}
 }
 
+func TestMultiAgentLogsUseVerifiedIdentity(t *testing.T) {
+	cfg := config.Config{Identity: config.Identity{
+		Enabled: true, RequireIdentity: true,
+		DefaultRole: &config.DefaultRole{RoleArn: "shared-role"},
+		Agents: map[string]config.IdentityAgent{
+			"portal": {AuthToken: "synthetic-secret-platform-token", Headers: config.IdentityHeaders{Token: "X-Portal-Token", User: "X-Portal-User"}},
+		},
+	}}
+	r := tenant.NewRegistry(context.Background(), cfg, nil)
+	t.Cleanup(func() { _ = r.Close() })
+	raw := tenant.WithIdentityHeaders(context.Background(), http.Header{
+		"X-Portal-Token": {"synthetic-secret-platform-token"},
+		"X-Portal-User":  {"synthetic-private-user"},
+	})
+	verified, err := r.Authenticate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(nil, nil, "test")
+	s.SetRequestLogLevel(RequestLogFull)
+	out := captureLog(t, func() {
+		rec := s.startToolCall(verified, callReq("synthetic-tool", nil))
+		rec.finish(nil, errors.New("synthetic-secret-platform-token"))
+	})
+	if strings.Count(out, `upstream_agent="portal"`) != 2 || !strings.Contains(out, "role_source=default_role") {
+		t.Fatal("verified upstream is missing from request logs", out)
+	}
+	if strings.Contains(out, "synthetic-secret-platform-token") || strings.Contains(out, "synthetic-private-user") {
+		t.Fatal("request logs leaked credentials or raw identity", out)
+	}
+	out = captureLog(t, func() {
+		s.startToolCall(raw, callReq("synthetic-tool", nil)).finish(nil, nil)
+	})
+	if strings.Contains(out, "upstream_agent") || strings.Contains(out, "synthetic-private-user") {
+		t.Fatal("unverified identity was attributed", out)
+	}
+}
+
+func TestGatewayLogsDistinguishUpstreamAgents(t *testing.T) {
+	cfg := config.Config{Identity: config.Identity{
+		Enabled: true, RequireIdentity: true,
+		DefaultRole: &config.DefaultRole{RoleArn: "shared-role"},
+		Agents: map[string]config.IdentityAgent{
+			"first":  {AuthToken: "synthetic-first-token", Headers: config.IdentityHeaders{Token: "X-Token", User: "X-User"}},
+			"second": {AuthToken: "synthetic-second-token", Headers: config.IdentityHeaders{Token: "X-Token", User: "X-User"}},
+		},
+	}}
+	r := tenant.NewRegistry(context.Background(), cfg, nil)
+	t.Cleanup(func() { _ = r.Close() })
+	s := New(nil, nil, "test")
+	s.SetRequestLogLevel(RequestLogBasic)
+	ids := make(map[string]bool)
+	for _, name := range []string{"first", "second"} {
+		ctx, err := r.Authenticate(tenant.WithIdentityHeaders(context.Background(), http.Header{
+			"X-Token": {"synthetic-" + name + "-token"}, "X-User": {"same-user"},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		principal := tenant.PrincipalFromContext(ctx)
+		ids[principal.ID] = true
+		out := captureLog(t, func() {
+			s.logGatewayCall(ctx, gatewayToolSpec{name: "synthetic-tool"}, &tenant.GatewayCaller{UserID: "same-user", Group: "default_role", RoleArn: "shared-role"}, gatewayEnvelope{Status: "OK"}, time.Now())
+		})
+		if !strings.Contains(out, `upstream_agent="`+name+`"`) || !strings.Contains(out, principal.ID) || !strings.Contains(out, "role_source=default_role") || strings.Contains(out, "-token") {
+			t.Fatal("gateway log is missing safe upstream attribution", out)
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatal("gateway callers shared a principal")
+	}
+	out := captureLog(t, func() {
+		s.logGatewayCall(context.Background(), gatewayToolSpec{name: "synthetic-tool"}, nil, gatewayEnvelope{Status: "ERROR"}, time.Now())
+	})
+	if strings.Contains(out, "upstream_agent") || strings.Contains(out, "principal_id") {
+		t.Fatal("gateway log attributed an unverified principal", out)
+	}
+}
+
 func TestHTTPRejectLogsAreSafeAndBounded(t *testing.T) {
 	for _, kind := range []string{"streamable-http", "sse"} {
 		t.Run(kind, func(t *testing.T) {

@@ -544,6 +544,101 @@ func TestSEC01PrivateAtomicPersistenceAndImages(t *testing.T) {
 	}
 }
 
+func TestSessionStoreReadsWaitForInternalWrites(t *testing.T) {
+	m := testManager(t, nil, t.TempDir())
+	if err := (&State{SessionID: "s1", Status: StatusCompleted}).persist(m.store); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		read func() error
+	}{
+		{"snapshot", func() error { _, err := m.store.load("s1"); return err }},
+		{"images", func() error { _, err := m.store.readImages("s1"); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.store.mu.Lock()
+			started, done := make(chan struct{}), make(chan error, 1)
+			go func() { close(started); done <- tc.read() }()
+			<-started
+			select {
+			case err := <-done:
+				m.store.mu.Unlock()
+				t.Fatalf("read did not synchronize with an internal atomic write: %v", err)
+			case <-time.After(30 * time.Millisecond):
+				m.store.mu.Unlock()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("read did not resume after write completed")
+			}
+		})
+	}
+}
+
+func TestSessionStoreConcurrentReadsAndAtomicWrites(t *testing.T) {
+	m := testManager(t, nil, t.TempDir())
+	snapshot := StateSnapshot{SessionID: "s1", Status: StatusCompleted, Conclusions: []string{"complete"}}
+	if err := m.store.persist(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.store.writeImage("s1", "img_0.png", []byte("image")); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	errors := make(chan error, 5)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		<-start
+		for i := range 64 {
+			snapshot.Checkpoint = i
+			if err := m.store.persist(snapshot); err != nil {
+				errors <- err
+				return
+			}
+			if err := m.store.writeImage("s1", "img_0.png", []byte("image")); err != nil {
+				errors <- err
+				return
+			}
+		}
+	})
+	for range 4 {
+		workers.Go(func() {
+			<-start
+			for range 256 {
+				state, err := m.store.load("s1")
+				if err != nil {
+					errors <- fmt.Errorf("snapshot during atomic write: %w", err)
+					return
+				}
+				if state.Status != StatusCompleted || len(state.Conclusions) != 1 {
+					errors <- fmt.Errorf("incomplete snapshot during atomic write")
+					return
+				}
+				images, err := m.store.readImages("s1")
+				if err != nil {
+					errors <- fmt.Errorf("images during atomic write: %w", err)
+					return
+				}
+				if len(images) != 1 || string(images[0].Data) != "image" {
+					errors <- fmt.Errorf("incomplete image during atomic write")
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+	close(errors)
+	for err := range errors {
+		t.Error(err)
+	}
+}
+
 func TestSEC01CaseAliasCannotReadOrOverwrite(t *testing.T) {
 	m := testManager(t, nil, t.TempDir())
 	if err := (&State{SessionID: "Session", Conclusions: []string{"original"}}).persist(m.store); err != nil {

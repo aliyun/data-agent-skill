@@ -152,6 +152,9 @@ func (s *Server) handleCreateSession(ctx context.Context, req mcp.CallToolReques
 		mode = normalizeMode(s.defaults.Mode) // identity group default, if any
 	}
 	if mode == "" {
+		mode = normalizeMode(s.mode)
+	}
+	if mode == "" {
 		if fileID != "" {
 			mode = "pro" // file analysis defaults to deep analysis
 		} else {

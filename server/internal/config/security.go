@@ -68,6 +68,24 @@ func integerFields(node *yaml.Node, names ...string) error {
 }
 
 func (i *Identity) UnmarshalYAML(node *yaml.Node) error {
+	if err := checkYAMLNodes(node, false); err != nil {
+		return err
+	}
+	fields, err := yamlFields(node)
+	if err != nil {
+		return err
+	}
+	_, agentsSet := fields["agents"]
+	if agentsSet {
+		if err := checkYAMLNodes(node, true); err != nil {
+			return err
+		}
+		if err := checkAgentIdentityYAML(node); err != nil {
+			return err
+		}
+	} else if len(fields["default_role"]) != 0 {
+		return errors.New("identity.default_role requires identity.agents")
+	}
 	if err := integerFields(node, "max_tenants"); err != nil {
 		return err
 	}
@@ -79,6 +97,7 @@ func (i *Identity) UnmarshalYAML(node *yaml.Node) error {
 	if v.MaxTenants <= 0 {
 		return errors.New("identity.max_tenants must be positive")
 	}
+	v.agentsSet = agentsSet
 	*i = Identity(v)
 	return nil
 }
@@ -247,7 +266,7 @@ func (c *Config) ValidateTransport(transport string) error {
 	if c.APIKey != "" {
 		return errors.New("API Key authentication is supported only with local stdio transport")
 	}
-	if !c.Identity.Enabled || !c.Identity.RequireIdentity || strings.TrimSpace(c.Identity.AuthToken) == "" || !ValidNamespace(c.Identity.Namespace) {
+	if !c.Identity.Enabled || !c.Identity.RequireIdentity || (!c.Identity.MultiAgent() && strings.TrimSpace(c.Identity.AuthToken) == "") || !ValidNamespace(c.Identity.Namespace) {
 		return errors.New("remote transport requires identity.enabled, require_identity, auth_token and a valid namespace; migrate anonymous or fallback configuration")
 	}
 	if c.Identity.MaxTenants <= 0 {

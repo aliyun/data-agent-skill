@@ -55,6 +55,37 @@ func newCreateServer(groupAgent, serverAgent string) *Server {
 	}
 }
 
+func TestCreateSessionRootMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, group, explicit, file, want string
+	}{
+		{"default", "", "", "", "", "auto"},
+		{"file default", "", "", "", "file", "pro"},
+		{"root", "ultra", "", "", "", "ultra"},
+		{"root overrides file default", "auto", "", "", "file", "auto"},
+		{"legacy group overrides root", "ultra", "lite", "", "", "lite"},
+		{"argument overrides defaults", "ultra", "lite", "pro", "", "pro"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newCreateServer("", "global-agent")
+			s.SetMode(tc.root)
+			s.defaults.Mode = tc.group
+			args := map[string]any{"query": "synthetic query"}
+			if tc.explicit != "" {
+				args["mode"] = tc.explicit
+			}
+			if tc.file != "" {
+				args["file_id"] = tc.file
+				args["file_name"] = "synthetic.csv"
+			}
+			errText, opts, called := callCreate(t, s, args)
+			if errText != "" || !called || opts.Mode != tc.want || opts.CustomAgentID != "global-agent" {
+				t.Fatalf("mode=%q want=%q called=%t error=%q", opts.Mode, tc.want, called, errText)
+			}
+		})
+	}
+}
+
 func TestCreateSessionWorkMode(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

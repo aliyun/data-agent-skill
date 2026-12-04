@@ -126,7 +126,7 @@ func (s *Server) withGateway(spec gatewayToolSpec) server.ToolHandlerFunc {
 		started := time.Now()
 		envelope := gatewayEnvelope{Status: "ERROR", RequestID: newRequestID()}
 		var caller *tenant.GatewayCaller
-		defer func() { s.logGatewayCall(spec, caller, envelope, started) }()
+		defer func() { s.logGatewayCall(ctx, spec, caller, envelope, started) }()
 		fail := func(err error, code, message string) (*mcp.CallToolResult, error) {
 			failure := &gatewayFailure{Code: code, Message: message}
 			var upstream *dataagent.GatewayError

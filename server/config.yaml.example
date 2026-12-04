@@ -4,6 +4,7 @@
 # Location: $DATA_AGENT_CONFIG > ./config.yaml > ~/.data-agent/config.yaml
 #           > ~/.data-agent/config.json (legacy)
 # Priority: env vars > .env file > this file > defaults.
+# 多接入环境密钥使用显式 auth_token_env / jwt.secret_env，禁止旧全局身份密钥覆盖。
 # Prefer environment/managed secret injection and the SDK credential chain.
 # Secret-bearing YAML/JSON/.env: default process-owned regular files, POSIX
 # 0600/0400 in trusted directories; public placeholders may be 0644.
@@ -15,8 +16,11 @@
 
 region: cn-hangzhou
 dms_unit: ""              # empty = auto-resolved via GetActiveRouteUnit
-workspace_id: ""          # empty = auto personal workspace
-custom_agent_id: ""       # empty = the backend's built-in agent
+workspace_id: ""          # empty = auto personal workspace; DATA_AGENT_WORKSPACE_ID
+custom_agent_id: ""       # empty = built-in agent; DATA_AGENT_CUSTOM_AGENT_ID
+mode: ""                  # 可选 auto/lite/pro/ultra；空/省略 = 文件 pro，其他 auto
+# 工具显式参数 > legacy groups/default 默认值（如有）> 根级默认值 > 工具内置值。
+# 多接入共用根级默认值；mode 无环境变量覆盖，显式 auto 也覆盖文件默认 pro。
 sessions_dir: ~/.data-agent/sessions
 
 # Default: SDK credential-chain AK/STS. Legacy API Key is local stdio only;
@@ -96,8 +100,14 @@ log:
     interval_seconds: 30
     max_bytes: 67108864
 
-# This template defaults to LOCAL STDIO ONLY. All HTTP/SSE deployments, gateway
-# on OR off, require enabled=true, require_identity=true and a nonempty auth_token.
+# This template defaults to LOCAL STDIO ONLY and keeps the legacy single ingress.
+# All HTTP/SSE deployments, gateway on OR off, require enabled=true,
+# require_identity=true and a valid platform token (legacy: identity.auth_token).
+# 多接入替换整个 identity 段，不要在本段追加 agents/default_role 或混用旧字段。
+# 完整示例：../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#multi-agent-access
+# 多接入用 identity.default_role.role_arn + identity.agents.<id>；没有 groups、
+# role_bindings、session_defaults；所有已验证用户共用角色，无逐用户 ACL。
+# workspace_id/custom_agent_id/mode 仅根级；上游须提供稳定可信用户身份。
 # No anonymous/global-key fallback for any remote tool or protocol method.
 # Every initialize/tools/list/call/notification and GET/POST/DELETE validates the
 # platform token and identity. Keep the token only with trusted upstreams, never users.
@@ -124,8 +134,8 @@ identity:
     secret: ""                  # inject IDENTITY_JWT_SECRET; HMAC key used as-is
     # All keys have equivalent signing authority within ONE trusted domain.
     # Use for rotation/mutually trusted apps, never unrelated organizations.
-    # Independent trust domains need separate instances/config; use distinct
-    # namespaces if sharing a sessions root. Keys do not isolate issuers.
+    # 多个上游可用 identity.agents 分配独立 token/密钥，但仍共享云角色。
+    # 需要不同 RAM 权限时保留适用的 legacy 映射或分开部署；多 keys 不隔离签名方。
     secrets: []                 # env: IDENTITY_JWT_SECRETS (comma-separated)
     header: ""                  # default x-aily-jwt; bare token, no Bearer prefix
   # RoleSessionName attribution only; mapping uses verified user_id/email.
@@ -168,8 +178,10 @@ identity:
   #    mode: pro
   #    users: ["<user-id>", "<user-email>"]
 
-# Remote local history: sessions_dir/identity-v2/<principal_id>/ with owner.json.
-# Protocol sessions, tenant cache and disk use principal-v2: namespace, auth_mode,
+# Legacy remote history: sessions_dir/identity-v2/<principal_id>/ with owner.json.
+# 多接入：identity-v3/<principal_id>/，另含接入方 ID；v3 不自动导入 v2 历史。
+# 接入方改名进入新历史域；修改配置/密钥需重启，客户端重新 initialize。
+# Legacy protocol sessions, tenant cache and disk use principal-v2: namespace, auth_mode,
 # tenant/agent scope (including absent scope) and typed user_id/email, even with
 # shared role mappings. Header/JWT histories do not merge automatically.
 # No automatic old v1 identity/<sanitized-key> fallback, claiming or migration.

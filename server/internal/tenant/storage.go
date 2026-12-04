@@ -22,7 +22,13 @@ type ownerRecord struct {
 
 // openTenantRoot never consults legacy identity/ directories. Every operation
 // below the administrator-controlled sessions directory uses an os.Root.
-func openTenantRoot(base, id string) (*os.Root, string, error) {
+func openTenantRoot(base, id string, version int) (*os.Root, string, error) {
+	layoutName := "identity-v2"
+	if version == 3 {
+		layoutName = "identity-v3"
+	} else if version != 2 {
+		return nil, "", errTenantStorage
+	}
 	if !principalIDPattern.MatchString(id) {
 		return nil, "", errTenantStorage
 	}
@@ -35,7 +41,7 @@ func openTenantRoot(base, id string) (*os.Root, string, error) {
 		return nil, "", errTenantStorage
 	}
 	defer root.Close()
-	layout, err := openPrivateDir(root, "identity-v2")
+	layout, err := openPrivateDir(root, layoutName)
 	if err != nil {
 		return nil, "", errTenantStorage
 	}
@@ -44,11 +50,11 @@ func openTenantRoot(base, id string) (*os.Root, string, error) {
 	if err != nil {
 		return nil, "", errTenantStorage
 	}
-	if err = verifyOwner(tenant, id); err != nil {
+	if err = verifyOwner(tenant, id, version); err != nil {
 		tenant.Close()
 		return nil, "", errTenantStorage
 	}
-	return tenant, filepath.Join(base, "identity-v2", id), nil
+	return tenant, filepath.Join(base, layoutName, id), nil
 }
 
 // Missing configured parents are created privately. Existing storage roots
@@ -120,7 +126,7 @@ func openPrivateDir(parent *os.Root, name string) (*os.Root, error) {
 	return root, nil
 }
 
-func verifyOwner(root *os.Root, id string) error {
+func verifyOwner(root *os.Root, id string, version int) error {
 	info, err := root.Lstat("owner.json")
 	if err == nil {
 		if !info.Mode().IsRegular() || !safeStorageOwner(info, true) {
@@ -143,7 +149,7 @@ func verifyOwner(root *os.Root, id string) error {
 		var owner ownerRecord
 		d := json.NewDecoder(bytes.NewReader(data))
 		d.DisallowUnknownFields()
-		if d.Decode(&owner) != nil || owner.Version != 2 || owner.PrincipalID != id {
+		if d.Decode(&owner) != nil || owner.Version != version || owner.PrincipalID != id {
 			return errTenantStorage
 		}
 		return nil
@@ -170,7 +176,7 @@ func verifyOwner(root *os.Root, id string) error {
 		return err
 	}
 	defer root.Remove(temp)
-	data, _ := json.Marshal(ownerRecord{Version: 2, PrincipalID: id})
+	data, _ := json.Marshal(ownerRecord{Version: version, PrincipalID: id})
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()

@@ -50,11 +50,10 @@ type Image struct {
 	Data []byte
 }
 
-// sessionStore owns the tenant root. The write lock also serializes initial
-// state creation for differently-cased IDs on case-insensitive filesystems.
+// Reads exclude trusted atomic renames so inode checks only reject external replacements.
 type sessionStore struct {
 	root *os.Root
-	mu   sync.Mutex
+	mu   sync.RWMutex
 }
 
 func openSessionStore(dir string) (*sessionStore, error) {
@@ -154,6 +153,8 @@ func (s *sessionStore) load(id string) (*StateSnapshot, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	dir, err := openDirectory(s.root, id, false)
 	if err != nil {
 		return nil, err
@@ -299,6 +300,8 @@ func (s *sessionStore) readImages(id string) ([]Image, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	dir, err := openDirectory(s.root, id, false)
 	if err != nil {
 		return nil, ErrSessionUnavailable

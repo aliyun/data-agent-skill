@@ -29,6 +29,7 @@ P2c/P3 and Wiki/ACL remain unimplemented; no gateway SQL history/execution, data
 ## Configuration
 
 Sources and priority (highest wins): **env vars > `.env` file > `config.yaml` > defaults**.
+多接入的环境密钥通过各自的 `auth_token_env` / `jwt.secret_env` 引用，不接受旧全局身份密钥覆盖；也支持受敏感文件检查的明文配置。
 
 The Go Server uses the **credentials-go default chain**, retaining providers for dynamic retrieval and RAM AssumeRole source chaining. It does not hand-read `~/.aliyun/config.json` or guarantee CLI-profile support. Configure a supported SDK provider; static STS environment values do not renew themselves.
 
@@ -54,6 +55,9 @@ or with the gateway off.
 
 ```yaml
 region: cn-hangzhou
+workspace_id: ""                   # 空 = 自动个人工作空间
+custom_agent_id: ""                # 空 = 后端内置智能体
+mode: ""                           # 可选 auto/lite/pro/ultra；空 = 文件 pro，其他 auto
 sessions_dir: ~/.data-agent/sessions
 agent_gateway:
   enabled: false
@@ -70,7 +74,7 @@ path, query, fragment, userinfo or VPC endpoint. HTTPS redirects are rejected.
 The 30s HTTP budget does not cover Resolver/STS time; 4 MiB caps decoded responses.
 See the [full gateway contract](references/INSTALLATION.md#optional-agentic-metadata-gateway).
 
-**Remote JWT example — verified claims, explicitly scoped groups and RAM roles.**
+**Remote JWT example — legacy 单接入，保留原 groups/default 与 identity-v2。**
 Every tool and protocol request must authenticate. This example requires complete,
 matching JWT scope; shared mappings may instead omit both tenant/agent mapping
 fields and support trusted Header identity or valid JWTs without scope claims.
@@ -119,7 +123,28 @@ After configuration and applicable validation/authorization, use
 See [Identity & RAM Role Assumption](#identity--ram-role-assumption-how-角色扮演-works)
 for mapping requirements and [all HTTP limits](references/INSTALLATION.md#remote-http-limits-and-protocol-lifecycle).
 
+### 多接入：独立鉴权，共享角色
+
+多个上游可以共用同一服务与 MCP 路径，用 `identity.agents.<id>` 独立配置平台 token、
+Header、JWT 和 STS 审计字段；所有通过 token 和用户身份校验的用户共享
+`identity.default_role.role_arn`，**没有用户白名单或逐用户 ACL**。
+
+完整的 Aily raw + 门户 Bearer YAML、请求头、密钥注入和迁移步骤见
+[多接入安装示例](references/INSTALLATION.md#multi-agent-access)。使用时**整体替换**旧 `identity`，
+不要与 `identity.auth_token/jwt/headers/groups/default` 混用；默认配置模板仍为 legacy 单接入。
+每个接入方一个有效 token，每个 token 只属于一个接入方；同名 token Header 可使用不同值。
+根级 `workspace_id/custom_agent_id/mode` 共用，不放入 agent；不支持 `role_bindings` 或 `session_defaults`。
+
+密钥用专用 `*_TOKEN` / `*_SECRET` 环境变量引用，不能由旧 `IDENTITY_*`/`AILY_SHARED_SECRET` 密钥覆盖。
+仍需可信上游认证最终用户并覆盖身份 Header，token 不下发用户，密钥不入日志。
+未设 `jwt.required_claims` 且 JWT Header 完全缺失时可用可信 Header；设置后必须提供匹配 JWT，
+空/无效/过期 JWT 不回退。多接入本地历史为 `identity-v3`，legacy 保留 `identity-v2`，不自动导入。
+旧 `groups` 白名单/多角色不能静默折叠为共享角色。修改配置须重启；`dacli --config` 不支持多接入。
+
 ### config.yaml (full reference)
+
+下表 `identity.auth_token`、`jwt`、`headers`、`groups/default` 和 identity 级审计字段仅用于 legacy；
+多接入字段见上方链接。两种 identity 不同时生效。
 
 Lookup order: `$DATA_AGENT_CONFIG` > `./config.yaml` > `~/.data-agent/config.yaml` > legacy `~/.data-agent/config.json` (JSON still parsed).
 
@@ -128,7 +153,8 @@ Lookup order: `$DATA_AGENT_CONFIG` > `./config.yaml` > `~/.data-agent/config.yam
 | `region` | `cn-hangzhou` | DMS region ID |
 | `dms_unit` | auto-resolved | DMSUnit override (skips `GetActiveRouteUnit` lookup) |
 | `workspace_id` | auto personal workspace | Default Data Agent workspace |
-| `custom_agent_id` | — | Default custom agent for sessions that omit one. An identity group's `custom_agent_id` wins over this; an explicit tool argument wins over both |
+| `custom_agent_id` | — | 服务根级后端智能体默认值，不是接入方 ID；legacy groups/default 优先，工具显式参数优先于两者 |
+| `mode` | 空 | 可选 auto/lite/pro/ultra；省略/空值保持文件分析 pro、其他 auto，显式 auto 也覆盖文件 pro；无 mode 环境变量。工具参数 > legacy groups/default（如有）> 根级默认值 > 工具内置值 |
 | `sessions_dir` | `~/.data-agent/sessions` | Local session state directory |
 | `dms_enterprise_endpoint` | `dms-enterprise.{region}.aliyuncs.com` | Host for the dms-enterprise metadata APIs (database/table/instance discovery, import tagging, `GetActiveRouteUnit`); set a VPC endpoint when public egress is unavailable. Not covered by any Data Agent endpoint setting |
 | `data_agent_endpoint` | `dms.{region}.aliyuncs.com` | Host for the AK/SK-signed Data Agent API (session create/send/status and the SSE stream) |
@@ -149,7 +175,7 @@ Lookup order: `$DATA_AGENT_CONFIG` > `./config.yaml` > `~/.data-agent/config.yam
 | `identity.jwt.header` | `x-aily-jwt` | Header carrying the bare token (no `Bearer ` prefix) |
 | `identity.session_name_claim` | `user_id` | STS RoleSessionName field: `user_id` \| `email` \| `enterprise_email` \| `employee_no` \| `tenant_id` \| `agent_id`. Header: missing selected value falls back to user_id, then email. JWT: an explicitly selected non-default claim must exist; only default user_id may fall back to email. Group matching always uses user_id/email |
 | `identity.require_identity` | `true` when omitted in YAML | Required for all remote tools and protocol methods; explicit false rejects remote startup |
-| `identity.auth_token` | — | Platform authentication token; **required whenever `identity.enabled`**, checked first on every request on both paths. Trusted upstreams only, never end users. Legacy name `shared_secret` still accepted; distinct from outbound API Key mode |
+| `identity.auth_token` | — | legacy 单接入平台 token，启用 identity 时必填，每个请求先校验；多接入改用各 agent 的 token。Trusted upstreams only, never end users. Legacy name `shared_secret` still accepted; distinct from outbound API Key mode |
 | `identity.session_name_prefix` | `aily` when the key is absent | STS RoleSessionName = `<prefix>-<session_name_claim value>`. Set it to an **empty string** to drop the prefix and use the bare value; omit the key to keep the historical `aily-` form. Env: `IDENTITY_SESSION_NAME_PREFIX` (empty = no prefix) |
 | `identity.headers.user/email/token` | `x-aily-user` / `x-aily-email` / `x-aily-token` | Identity header names (rename for non-Aily upstreams) |
 | `identity.default` | — | Optional role for authenticated, unmatched users; shared when unscoped, otherwise only within its exact JWT tenant/agent scope |
@@ -164,7 +190,9 @@ unlimited mode. Per-principal/session caps cannot exceed their corresponding tot
 
 ### .env / environment variables
 
-The `.env` file (path: `$DATA_AGENT_ENV_FILE`, else `./.env`) is loaded into the process environment at startup without overriding already-set variables — so every row below works from either place.
+The `.env` file (path: `$DATA_AGENT_ENV_FILE`, else `./.env`) is loaded into the process environment at startup without overriding already-set variables.
+旧 `IDENTITY_*` / `AILY_SHARED_SECRET` 身份变量仅用于 legacy：多接入下旧密钥非空会启动失败，
+`IDENTITY_SESSION_NAME_PREFIX` 存在（即使空值）也会失败；须改用显式引用的专用变量及 agent 审计字段。
 
 | Variable | Purpose |
 |----------|---------|
@@ -178,20 +206,22 @@ The `.env` file (path: `$DATA_AGENT_ENV_FILE`, else `./.env`) is loaded into the
 | `AILY_SHARED_SECRET` / `IDENTITY_SHARED_SECRET` / `IDENTITY_AUTH_TOKEN` | Overrides `identity.auth_token` |
 | `IDENTITY_JWT_SECRET` | Overrides `identity.jwt.secret` (HS256 key for the upstream-signed identity token) |
 | `IDENTITY_JWT_SECRETS` | Comma-separated extra HS256 keys, equivalent signing authority in one trusted domain; not for untrusted issuers |
-| `IDENTITY_SESSION_NAME_PREFIX` | Overrides `identity.session_name_prefix`; an **empty** value means no prefix (unset keeps the config/default) |
+| `IDENTITY_SESSION_NAME_PREFIX` | Overrides legacy `identity.session_name_prefix`; an **empty** value means no prefix (unset keeps the config/default) |
+| `SALES_MCP_TOKEN` / `FINANCE_MCP_TOKEN` / `SALES_JWT_SECRET` | 多接入示例专用变量；由 auth_token_env / jwt.secret_env 显式引用，名称分别以 _TOKEN / _SECRET 结尾 |
 | `MCP_TRANSPORT` / `MCP_PORT` | `stdio` (default) \| `streamable-http` \| `sse`; port is required for HTTP transports |
 | `DATA_AGENT_LOG_REQUESTS` | `basic` \| `full` \| `off`; overrides `log.requests`. Unset = `basic` on HTTP transports, `off` on stdio |
 | `DATA_AGENT_DEBUG_SSE` | `1` = bounded SSE diagnostic metadata, not raw payloads or credentials |
 
 ## Identity & RAM Role Assumption (how 角色扮演 works)
 
-Every remote request follows platform token → verified Principal → shared or scoped
-role mapping → protocol ownership and bounded body → dispatch. Only business tools
-then initialize a Tenant/STS provider. Authentication/mapping rejection must not
-create a Tenant or call STS. This applies to **all** old/new tools and protocol
-methods, independently of gateway flags.
+每个远程请求先校验平台 token 与用户身份，再采用 legacy shared/scoped 角色映射或多接入
+全局 `default_role`，校验协议会话归属后才派发。仅业务工具初始化 Tenant/STS，拒绝的身份
+不创建 Tenant 或调用 STS；所有新旧工具和协议方法一致，与 gateway 开关无关。
 
 ### Identity headers & caller authentication
+
+本节 Header 默认名、groups/default 与下节 v2 历史仅描述 legacy 单接入；
+[多接入](references/INSTALLATION.md#multi-agent-access) 显式配置各接入方 Header，使用共享 default_role 和 v3 历史。
 
 | Setting | Default header | Purpose |
 |---|---|---|
@@ -224,9 +254,10 @@ client-supplied identity headers and ensure namespace-wide identifier uniqueness
 **Never distribute the platform token to end users**; restrict server access to
 trusted upstreams. The token authenticates the upstream, not a self-reported end
 user. Do not remove a rejected JWT to retry automatically as Header identity.
-Namespace is administrator-chosen and stable, never a request value. Shared JWT
-keys are equivalent signers in one trusted domain; independent issuers require
-separate instances/configurations and distinct namespaces if sharing a sessions root.
+Namespace is administrator-chosen and stable, never a request value. Legacy JWT
+keys are equivalent signers in one trusted domain.
+多个上游可用 `identity.agents` 独立 token/密钥接入，但仍共享云角色；若需要不同 RAM 权限，
+应保留适用的 legacy 映射或分开部署，多 keys 本身不隔离签名方。
 
 A missing Header `session_name_claim` value falls back to `user_id`, then `email`.
 On the JWT path, an explicitly selected non-default claim must exist; only the
@@ -304,7 +335,7 @@ toolchain. stdio is local-only and does not separate chat users.
 ### Option 2: Streamable HTTP (standalone long-running service)
 
 For authorized shared/hosted deployments, first configure mandatory identity,
-shared or scoped mappings, secrets and limits above. This includes localhost and
+legacy shared/scoped mappings or multi-agent default_role, secrets and limits above. This includes localhost and
 gateway-disabled servers. `MCP_PORT` must be set explicitly; these commands are not
 release approval:
 
@@ -315,8 +346,9 @@ MCP_TRANSPORT=streamable-http MCP_PORT=8931 \
 
 Register in the client (endpoint path `/mcp`). This routing-only fragment is not a
 complete authentication setup: a trusted upstream must supply the platform token
-and JWT, or trusted Header identity with no JWT under shared mappings, for **every**
-request, including notifications and DELETE. Never distribute the platform token
+and JWT, or permitted trusted Header identity (legacy shared mappings, or multi-agent
+without required_claims and with the JWT header absent), for **every** request,
+including notifications and DELETE. Never distribute the platform token
 to end users. Keep secrets out of URLs, use protected transport outside loopback,
 and reject hosts that cannot carry authentication on all required methods:
 
@@ -368,6 +400,9 @@ location / {
 ```
 
 ### Option 3: Multi-tenant deployment (e.g. Feishu Aily)
+
+以下为 legacy 单接入的多用户示例，原 groups/default 继续可用；多个上游独立 token 请改用
+[多接入示例](references/INSTALLATION.md#multi-agent-access)，不要在本例追加 agents。
 
 All remote deployments are identity-enabled. For explicitly scoped mappings, use
 the JWT example above and validate complete matching platform claims and renewal.
@@ -456,8 +491,11 @@ This works with JWT enabled or disabled, but not with explicitly scoped mappings
 In dacli, `--jwt ''` omits the header; it does not send an empty JWT header (which
 the server rejects). Do not use this as an automatic retry for a rejected JWT.
 
-`--config` reads only `identity.auth_token`; it neither issues/signs JWTs nor loads
-server environment/`.env` overrides. Nonempty `--token` overrides `AILY_TOKEN`, and
+`--config` reads only legacy `identity.auth_token`; it neither issues/signs JWTs nor loads
+server environment/`.env` overrides. dacli 固定 `x-aily-token/user/email/jwt`，没有自定义 Header/Bearer
+或多接入 profile 选择；`--config` 读取多接入配置会明确报错，不取第一套。
+兼容 Aily raw Header 的接入方可由可信运维注入 `AILY_TOKEN`/身份并省略 `--config`；
+其他接入方使用兼容 MCP 客户端或专用 HTTP 集成测试。 Nonempty `--token` overrides `AILY_TOKEN`, and
 the selected token takes precedence over `--config`; the file is read only when
 that token is empty. Without `--config`, no config file is read. Existing secret-file
 ownership, permission and trusted-directory checks still apply. The server signing

@@ -209,7 +209,7 @@ func TestUsersSharingRoleGetSeparateTenants(t *testing.T) {
 		if roleArn != sharedRole {
 			t.Fatalf("unexpected role arn %q", roleArn)
 		}
-		sessionNames = append(sessionNames, sessionName(r.cfg.Identity.Prefix(), key))
+		sessionNames = append(sessionNames, key)
 		return fakeProvider{}, nil
 	}
 

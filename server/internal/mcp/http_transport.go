@@ -71,7 +71,7 @@ func (s *Server) newRemoteTransport(ctx context.Context, kind string) (*remoteTr
 		return nil, err
 	}
 	seen := map[string]bool{}
-	for _, name := range []string{s.hdrUser, s.hdrEmail, s.hdrToken, s.hdrJWT} {
+	for _, name := range s.identityHeaderNames() {
 		lower := strings.ToLower(name)
 		if !validHeaderName(name) || seen[lower] {
 			return nil, errors.New("invalid or conflicting identity header configuration")
@@ -216,6 +216,8 @@ func (t *remoteTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code, stage := http.StatusForbidden, "mapping"
 		if tenant.IsAuthenticationError(err) {
 			code, stage = http.StatusUnauthorized, "identity"
+		} else if tenant.IsIdentityHeaderError(err) {
+			code, stage = http.StatusBadRequest, "headers"
 		}
 		t.reject(w, r, code, stage)
 		return
@@ -454,7 +456,7 @@ func (t *remoteTransport) checkHeaders(r *http.Request) int {
 	}
 	// Count case-insensitively even for synthetic requests whose maps were not
 	// canonicalized by net/http. Also reject proxy-coalesced identity duplicates.
-	sensitive := []string{t.owner.hdrUser, t.owner.hdrEmail, t.owner.hdrToken, t.owner.hdrJWT, "Authorization", "Mcp-Session-Id", "Content-Type", "Content-Encoding"}
+	sensitive := append([]string{"Authorization", "Mcp-Session-Id", "Content-Type", "Content-Encoding"}, t.owner.identityHeaderNames()...)
 	for _, target := range sensitive {
 		count := 0
 		for key, values := range r.Header {
@@ -471,11 +473,13 @@ func (t *remoteTransport) checkHeaders(r *http.Request) int {
 			return http.StatusBadRequest
 		}
 	}
-	if !t.owner.jwtIdentity && len(r.Header.Values(t.owner.hdrJWT)) != 0 {
-		return http.StatusBadRequest
-	}
-	if r.Header.Get("Authorization") != "" && !strings.EqualFold(t.owner.hdrToken, "Authorization") && !strings.EqualFold(t.owner.hdrJWT, "Authorization") {
-		return http.StatusBadRequest // no competing, silently ignored credential channel
+	if !t.owner.multiAgentIdentity {
+		if !t.owner.jwtIdentity && len(r.Header.Values(t.owner.hdrJWT)) != 0 {
+			return http.StatusBadRequest
+		}
+		if r.Header.Get("Authorization") != "" && !strings.EqualFold(t.owner.hdrToken, "Authorization") && !strings.EqualFold(t.owner.hdrJWT, "Authorization") {
+			return http.StatusBadRequest // no competing, silently ignored credential channel
+		}
 	}
 	if encoding := r.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		return http.StatusUnsupportedMediaType

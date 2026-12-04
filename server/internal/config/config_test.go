@@ -460,6 +460,121 @@ aily:
 	}
 }
 
+func TestLegacyNumericGroupKeys(t *testing.T) {
+	for _, section := range []string{"identity", "aily"} {
+		for _, tc := range []struct{ name, prefix, groups string }{
+			{"numeric", "", "{123: {role_arn: synthetic-role, users: [alice]}}"},
+			{"alias", "group_key: &group_key 123\n", "{*group_key : {role_arn: synthetic-role, users: [alice]}}"},
+			{"merge", "group_defaults: &group_defaults {123: {role_arn: synthetic-role, users: [alice]}}\n", "{<<: *group_defaults}"},
+		} {
+			t.Run(section+"/"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				writeConfig(t, tc.prefix+section+":\n  enabled: true\n  auth_token: synthetic-file-token\n  groups: "+tc.groups+"\n")
+				cfg, _, err := Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				name, group, err := cfg.ResolveGroup(IdentityClaims{AuthMode: "headers", UserID: "alice"})
+				if err != nil || name != "123" || group.RoleArn != "synthetic-role" {
+					t.Fatalf("numeric legacy group mapping changed: %v", err)
+				}
+				if err := cfg.ValidateTransport("sse"); err != nil {
+					t.Fatal(err)
+				}
+				if section == "identity" {
+					if token, err := LoadAuthToken(os.Getenv("DATA_AGENT_CONFIG")); err != nil || token != "synthetic-file-token" {
+						t.Fatalf("legacy client rejected numeric groups: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyRootModeNull(t *testing.T) {
+	identity := "identity: {enabled: true, auth_token: synthetic-file-token, default: {role_arn: synthetic-role}}\n"
+	for _, tc := range []struct{ name, body string }{
+		{"empty YAML", "mode:\n" + identity},
+		{"null YAML", "mode: null\n" + identity},
+		{"tilde YAML", "mode: ~\n" + identity},
+		{"JSON", `{"mode":null,"identity":{"enabled":true,"auth_token":"synthetic-file-token","default":{"role_arn":"synthetic-role"}}}`},
+		{"alias", "empty: &empty null\nmode: *empty\n" + identity},
+		{"merge", "defaults: &defaults {mode: null}\n<<: *defaults\n" + identity},
+		{"merge override", "defaults: &defaults {mode: pro}\n<<: *defaults\nmode: null\n" + identity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			writeConfig(t, tc.body)
+			cfg, _, err := Load()
+			if err != nil || cfg.Mode != "" {
+				t.Fatalf("null mode must retain tool-specific defaults: %v", err)
+			}
+			if token, err := LoadAuthToken(os.Getenv("DATA_AGENT_CONFIG")); err != nil || token != "synthetic-file-token" {
+				t.Fatalf("legacy client rejected null mode: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyIdentityEnvironmentPrecedence(t *testing.T) {
+	for _, section := range []string{"identity", "aily"} {
+		for _, tc := range []struct {
+			name, aily, shared, auth, want string
+		}{
+			{"file", "", "", "", "synthetic-file-token"},
+			{"aily environment", "synthetic-aily-token", "", "", "synthetic-aily-token"},
+			{"shared environment", "synthetic-aily-token", "synthetic-shared-token", "", "synthetic-shared-token"},
+			{"auth environment", "synthetic-aily-token", "synthetic-shared-token", "synthetic-auth-token", "synthetic-auth-token"},
+		} {
+			t.Run(section+"/"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				writeConfig(t, section+":\n  enabled: true\n  require_identity: true\n  shared_secret: synthetic-file-token\n  default: {role_arn: synthetic-role}\n")
+				t.Setenv("AILY_SHARED_SECRET", tc.aily)
+				t.Setenv("IDENTITY_SHARED_SECRET", tc.shared)
+				t.Setenv("IDENTITY_AUTH_TOKEN", tc.auth)
+				cfg, _, err := Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.Identity.AuthToken != tc.want || cfg.Identity.MultiAgent() || cfg.LegacyIdentity != nil {
+					t.Fatal("legacy token precedence or alias normalization changed")
+				}
+				if err := cfg.ValidateTransport("streamable-http"); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyJWTEnvironmentRotation(t *testing.T) {
+	clearEnv(t)
+	writeConfig(t, `
+identity:
+  enabled: true
+  auth_token: synthetic-file-token
+  session_name_prefix: file-prefix
+  jwt:
+    enabled: true
+    secret: synthetic-file-key
+    secrets: [synthetic-file-rotation]
+  default: {role_arn: synthetic-role}
+`)
+	t.Setenv("IDENTITY_JWT_SECRET", "synthetic-env-key")
+	t.Setenv("IDENTITY_JWT_SECRETS", " synthetic-env-rotation-a, , synthetic-env-rotation-b ")
+	t.Setenv("IDENTITY_SESSION_NAME_PREFIX", "")
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Identity.JWT.Secret != "synthetic-env-key" || strings.Join(cfg.Identity.JWT.Secrets, ",") != "synthetic-file-rotation,synthetic-env-rotation-a,synthetic-env-rotation-b" {
+		t.Fatal("legacy JWT environment replacement or rotation append changed")
+	}
+	if cfg.Identity.SessionNamePrefix == nil || cfg.Identity.Prefix() != "" {
+		t.Fatal("explicitly empty legacy environment prefix was not preserved")
+	}
+}
+
 func TestLoadLegacyJSONConfig(t *testing.T) {
 	clearEnv(t)
 	path := filepath.Join(t.TempDir(), "config.json")

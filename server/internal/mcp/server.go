@@ -32,6 +32,7 @@ type Server struct {
 	// customAgentID is the server-wide default custom agent, below any
 	// identity group default.
 	customAgentID string
+	mode          string
 
 	// identity header names copied into the request context on HTTP/SSE
 	// transports; default to the Feishu Aily convention (x-aily-*).
@@ -41,7 +42,9 @@ type Server struct {
 	hdrJWT   string
 	// jwtIdentity is true when identity comes from a signed token, so the
 	// plain identity headers must not be treated as the caller.
-	jwtIdentity bool
+	jwtIdentity        bool
+	multiAgentIdentity bool
+	agentHeaderNames   []string
 
 	// reqLog controls how much of each tool call reaches the log.
 	reqLog RequestLogLevel
@@ -72,6 +75,8 @@ type SessionDefaults struct {
 // SetCustomAgentID sets the server-wide default custom agent, used when
 // neither the tool call nor the caller's identity group names one.
 func (s *Server) SetCustomAgentID(id string) { s.customAgentID = id }
+
+func (s *Server) SetMode(mode string) { s.mode = mode }
 
 // resolveCustomAgentID picks the custom agent for a new session: the explicit
 // tool argument, else the caller's identity group default, else the
@@ -192,6 +197,26 @@ func (s *Server) PerfStats() map[string]any {
 	return out
 }
 
+func (s *Server) SetIdentityConfig(identity config.Identity) {
+	s.multiAgentIdentity = identity.MultiAgent()
+	s.agentHeaderNames = nil
+	if s.multiAgentIdentity {
+		s.agentHeaderNames = identity.HeaderNames()
+		return
+	}
+	s.SetIdentityHeaders(identity.Headers.User, identity.Headers.Email, identity.Headers.Token)
+	if identity.JWT.Enabled {
+		s.EnableJWTIdentity(identity.JWT.Header)
+	}
+}
+
+func (s *Server) identityHeaderNames() []string {
+	if s.multiAgentIdentity {
+		return s.agentHeaderNames
+	}
+	return []string{s.hdrUser, s.hdrEmail, s.hdrToken, s.hdrJWT}
+}
+
 // SetIdentityHeaders overrides the HTTP header names carrying the end-user
 // identity (defaults: x-aily-user / x-aily-email / x-aily-token).
 func (s *Server) SetIdentityHeaders(user, email, token string) {
@@ -293,6 +318,9 @@ func (s *Server) withTenant(h func(*Server, context.Context, mcp.CallToolRequest
 // install a trusted Principal before dispatch, and tool-time Resolve consumes
 // only that verified context.
 func (s *Server) identityHTTPContext(ctx context.Context, r *http.Request) context.Context {
+	if s.multiAgentIdentity {
+		return tenant.WithIdentityHeaders(ctx, r.Header)
+	}
 	if len(r.Header.Values(s.hdrJWT)) != 0 {
 		ctx = tenant.WithJWT(ctx, strings.TrimSpace(r.Header.Get(s.hdrJWT)))
 	}

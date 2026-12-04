@@ -117,6 +117,7 @@ func run() (err error) {
 
 	srv := mcpserver.New(mgr, client, version)
 	srv.SetCustomAgentID(cfg.CustomAgentID)
+	srv.SetMode(cfg.Mode)
 	srv.ApplyRequestLogConfig(cfg.Log.Requests)
 	srv.EnableGateway(cfg.AgentGateway.Enabled, cfg.AgentGateway.DataSourcesEnabled, remote)
 
@@ -146,10 +147,7 @@ func run() (err error) {
 		if collector != nil {
 			collector.AddSource("tenants", registry.PerfStats)
 		}
-		srv.SetIdentityHeaders(cfg.Identity.Headers.User, cfg.Identity.Headers.Email, cfg.Identity.Headers.Token)
-		if cfg.Identity.JWT.Enabled {
-			srv.EnableJWTIdentity(cfg.Identity.JWT.Header)
-		}
+		srv.SetIdentityConfig(cfg.Identity)
 		if err := srv.ConfigureHTTP(cfg.HTTP, registry.Authenticate); err != nil {
 			return err
 		}
@@ -166,7 +164,11 @@ func run() (err error) {
 				CustomAgentID: t.Defaults.CustomAgentID,
 			}, nil
 		})
-		log.Printf("remote identity enabled namespace=%q jwt=%t groups=%d", cfg.Identity.Namespace, cfg.Identity.JWT.Enabled, len(cfg.Identity.Groups))
+		if cfg.Identity.MultiAgent() {
+			log.Printf("remote identity enabled namespace=%q agents=%d role_source=default_role", cfg.Identity.Namespace, len(cfg.Identity.Agents))
+		} else {
+			log.Printf("remote identity enabled namespace=%q jwt=%t groups=%d", cfg.Identity.Namespace, cfg.Identity.JWT.Enabled, len(cfg.Identity.Groups))
+		}
 	}
 	if collector != nil {
 		perfCtx, stopPerf := context.WithCancel(context.Background())

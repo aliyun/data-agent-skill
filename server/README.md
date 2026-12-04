@@ -76,6 +76,13 @@ secrets and deployment changes require separate administrator authorization; see
 
 Priority: **env vars > `.env` > `config.yaml` > defaults**. Config file lookup:
 `$DATA_AGENT_CONFIG` > `./config.yaml` > `~/.data-agent/config.yaml`.
+多接入的环境密钥通过各自的 `auth_token_env` / `jwt.secret_env` 引用，不能由旧全局身份密钥变量覆盖；也支持受敏感文件检查的明文配置。
+
+根级 `workspace_id`、`custom_agent_id`、`mode` 是服务级默认值；前两项仍分别由
+`DATA_AGENT_WORKSPACE_ID`、`DATA_AGENT_CUSTOM_AGENT_ID` 覆盖。`mode` 可选
+`auto/lite/pro/ultra`，省略或空值保持文件分析 `pro`、其他会话 `auto`；显式 `auto`
+也会覆盖文件分析的内置 `pro`。不新增 mode 环境变量。工具显式参数优先；legacy 的
+`groups/default` 默认值仍优先于根级默认值。这些默认值不是资源白名单。
 
 Without a nonempty API Key, startup uses the **credentials-go default chain**,
 retaining the provider for subsequent credential retrieval and RAM AssumeRole
@@ -105,8 +112,10 @@ The independent Python CLI skill is unchanged.
 ### Remote identity and history migration
 
 The remediation contract requires **all** HTTP/SSE deployments, gateway on or
-off, to use `identity.enabled=true`, `require_identity=true` and nonempty
-`auth_token` (prefer `IDENTITY_AUTH_TOKEN`). Omitted YAML `require_identity`
+off, to use `identity.enabled=true`, `require_identity=true` and a platform token.
+单接入使用 `identity.auth_token`（推荐 `IDENTITY_AUTH_TOKEN`），多接入使用
+`identity.agents` 的独立 token；两种配置不能混用，见下方多接入说明。
+Omitted YAML `require_identity`
 defaults to true; explicit false rejects remote startup. Omitted/empty
 `identity.namespace` defaults to `default`; explicit valid values are unchanged.
 Namespace is a stable administrator-chosen trust domain, 1–64 characters
@@ -117,6 +126,8 @@ platform token and identity before body reading/dispatch. Only trusted upstreams
 may hold the platform token; never distribute it to end users. There is no anonymous
 or global-AK/key fallback for remote methods. stdio remains local-only, one SDK or
 API Key process identity, never per-chat-user authorization.
+
+以下 JWT、角色映射与 v2 历史规则仅适用于 **legacy 单接入**，原配置完整保留。
 
 With `identity.jwt.enabled=true`, a **completely absent JWT header** permits trusted
 Header `user`/`email` identity, subject to shared mappings below. A present but empty,
@@ -141,9 +152,10 @@ On either Header path, the trusted upstream must authenticate the caller, overwr
 client-supplied identity headers, keep the platform token from end users, and ensure
 identifier uniqueness within the namespace. Restrict server access to trusted
 upstreams; the token authenticates that upstream, not an end user's self-reported
-identity. All configured JWT keys have equivalent signing authority within **one
-trusted domain**, not independent issuer isolation. Unrelated issuers need separate
-instances/configurations and different namespaces if sharing a sessions root.
+identity. Legacy JWT keys have equivalent signing authority within **one
+trusted domain**, not independent issuer isolation.
+多个上游可改用下述 `identity.agents` 分别配置 token 和 JWT 密钥，但仍共享云角色；
+需要不同 RAM 权限时，保留适用的 legacy 映射或分开部署，不能靠多密钥实现权限隔离。
 
 For RoleSessionName attribution, a missing `session_name_claim` value on the Header
 path falls back to `user_id`, then `email`. On the JWT path, an explicitly selected
@@ -162,6 +174,28 @@ ownership, backup and validation of IDs/files/permissions; ambiguous histories
 remain offline. Local ownership markers are not cloud session ACLs or row
 isolation. Same-role users normally share cloud permissions; RoleSessionName is
 attribution only. See the [identity and migration reference](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#multi-tenant-identity-mode-required-remotely).
+
+### Multi-agent access
+
+多个上游可共用同一 MCP 路径，通过 `identity.agents.<id>` 各自配置
+`auth_token` 或 `auth_token_env`、`token_format`、`headers.token/user/email`、
+`jwt` 与 `session_name_claim/prefix`。完整 YAML 和请求头见
+[多接入安装示例](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#multi-agent-access)。
+默认 [config.yaml.example](config.yaml.example) 仍为单接入；启用多接入须**整体替换**旧 identity 段。
+
+- 所有鉴权通过的用户统一使用 `identity.default_role.role_arn`，不做用户白名单或逐用户 ACL；
+  没有 `groups`、`role_bindings`、`session_defaults`。agent 内不配置角色或业务默认参数。
+- 每个 token 只属于一个接入方，每个接入方一个有效 token；同名 token Header 可配置不同值。
+  token/JWT 分别支持 raw/bearer，配置只存本体，Bearer 前缀仅在请求中发送。
+- 使用专用 `*_TOKEN` / `*_SECRET` 环境变量；旧全局 token/JWT 密钥变量非空即启动失败，
+  `IDENTITY_SESSION_NAME_PREFIX` 存在（包括空值）也失败。密钥不写日志，配置不做 `${VAR}` 展开。
+- token 不能代替用户身份。可信上游必须认证用户、覆盖可伪造 Header，不向最终用户下发 token。
+  未设 `jwt.required_claims` 且 JWT Header 完全缺失时可用可信 Header；设置后必须提供精确匹配
+  tenant_id/agent_id 的 JWT。空/无效/过期 JWT 不回退，有效 JWT 不混入普通 Header 身份。
+- 多接入使用 `identity-v3`，隔离接入方及用户的协议会话、缓存和本地历史；legacy 保持 `identity-v2`，
+  **不自动导入历史**。本地隔离不代表共享云角色有独立远程会话 ACL 或行级权限。
+- 旧 groups 的白名单、不同角色/来源范围不得静默合并；迁移需明确接受共享权限模型。
+  修改配置需重启，客户端重新 initialize；旧 setup 不应覆盖多接入配置，`dacli --config` 不支持此模式。
 
 ### Upgrading an existing deployment
 
@@ -361,7 +395,8 @@ Key environment variables:
 | `MCP_TRANSPORT` | `stdio` (default) / `streamable-http` / `sse` |
 | `MCP_PORT` | Listen port; required for the HTTP transports |
 | `DATA_AGENT_CONFIG` | Explicit config.yaml path |
-| `DATA_AGENT_WORKSPACE_ID` | Default workspace (empty = auto-discovery) |
+| `DATA_AGENT_WORKSPACE_ID` | Default workspace (empty = auto-discovery); overrides root `workspace_id` |
+| `DATA_AGENT_CUSTOM_AGENT_ID` | 覆盖根级 `custom_agent_id`；多接入所有接入方共用 |
 | `DATA_AGENT_WAIT_CAP` | Blocking-wait ceiling in seconds (default 55, chosen to stay under nginx's default 60s `proxy_read_timeout`) |
 | `DATA_AGENT_LOG` | `1`/`true`/`on` enables ordinary file logging; default disabled (stderr) |
 | `DATA_AGENT_LOG_FILE` | Optional server/request log path (default `~/.data-agent/server.log`; `~/` supported) |
@@ -544,8 +579,11 @@ make dacli
 ./bin/dacli ... ask <db> "<tables>" "<question>"  # end-to-end analysis
 ```
 
-dacli also accepts `--config` to read `identity.auth_token` from an existing server
+dacli also accepts `--config` to read `identity.auth_token` from an existing legacy
 configuration file without copying the token into shell history or process arguments.
+`dacli` 固定使用 `x-aily-token/user/email/jwt`，不支持自定义 Header/Bearer 或多接入 profile 选择。
+`--config` 读取多接入配置会明确报错，不取第一套 token；兼容 Aily raw Header 的接入方可由可信运维
+显式注入 `AILY_TOKEN`/身份并省略 `--config`。自定义 Header/Bearer 请用兼容客户端或 HTTP 集成测试。
 For an authorized trusted upstream/operator using shared mappings, the 8931 Header
 examples below work with JWT either enabled or disabled. Replace `actual-user` with
 the actual authenticated, mapped user; never give this token/config file to end users:

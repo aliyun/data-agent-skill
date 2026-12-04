@@ -127,6 +127,7 @@ type Registry struct {
 	restores      chan struct{}
 	newProviderFn func(string, string) (credential.Credential, error)
 	restoreFn     func(context.Context, *session.Manager)
+	configErr     error
 }
 
 func NewRegistry(baseCtx context.Context, cfg config.Config, base credential.Credential) *Registry {
@@ -136,22 +137,29 @@ func NewRegistry(baseCtx context.Context, cfg config.Config, base credential.Cre
 	if cfg.Identity.MaxTenants == 0 {
 		cfg.Identity.MaxTenants = 128
 	}
-	groups := make(map[string]config.IdentityGroup, len(cfg.Identity.Groups))
-	for name, g := range cfg.Identity.Groups {
-		g.Users = append([]string(nil), g.Users...)
-		groups[name] = g
+	if cfg.Identity.Groups != nil {
+		groups := make(map[string]config.IdentityGroup, len(cfg.Identity.Groups))
+		for name, g := range cfg.Identity.Groups {
+			g.Users = append([]string(nil), g.Users...)
+			groups[name] = g
+		}
+		cfg.Identity.Groups = groups
 	}
-	cfg.Identity.Groups = groups
 	if cfg.Identity.Default != nil {
 		g := *cfg.Identity.Default
 		g.Users = append([]string(nil), g.Users...)
 		cfg.Identity.Default = &g
 	}
 	cfg.Identity.JWT.Secrets = append([]string(nil), cfg.Identity.JWT.Secrets...)
-	prefix := cfg.Identity.Prefix()
-	cfg.Identity.SessionNamePrefix = &prefix
+	if !cfg.Identity.MultiAgent() {
+		prefix := cfg.Identity.Prefix()
+		cfg.Identity.SessionNamePrefix = &prefix
+	}
 	ctx, cancel := context.WithCancel(baseCtx)
 	r := &Registry{baseCtx: ctx, cancel: cancel, cfg: cfg, base: base, tenants: map[string]*Tenant{}, inflight: map[string]*initialization{}, initLimit: maxInitializations, initTimeout: initializationTimeout, restores: make(chan struct{}, maxRestores)}
+	if cfg.Identity.MultiAgent() {
+		r.configErr = cfg.ValidateTransport("")
+	}
 	r.newProviderFn = r.newRoleProvider
 	r.restoreFn = func(ctx context.Context, m *session.Manager) { m.RestoreSessions(ctx) }
 	return r
@@ -167,9 +175,15 @@ func (r *Registry) Authenticate(ctx context.Context) (context.Context, error) {
 		return nil, errClosed
 	}
 	id := r.cfg.Identity
+	if r.configErr != nil || !id.Enabled || !id.RequireIdentity || !config.ValidNamespace(id.Namespace) {
+		return nil, errAuthentication
+	}
+	if id.MultiAgent() {
+		return r.authenticateAgent(ctx)
+	}
 	user, email, token := IdentityFromContext(ctx)
 	expectedHash, actualHash := sha256.Sum256([]byte(id.AuthToken)), sha256.Sum256([]byte(token))
-	if !id.Enabled || !id.RequireIdentity || strings.TrimSpace(id.AuthToken) == "" || !config.ValidNamespace(id.Namespace) || subtle.ConstantTimeCompare(expectedHash[:], actualHash[:]) != 1 {
+	if strings.TrimSpace(id.AuthToken) == "" || subtle.ConstantTimeCompare(expectedHash[:], actualHash[:]) != 1 {
 		return nil, errAuthentication
 	}
 	var claims *Claims
@@ -211,7 +225,10 @@ func (r *Registry) Authenticate(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth := &verifiedIdentity{registry: r, principal: *principal, group: group, mapped: mapped, sessionValue: sessionValue, roleSessionName: sessionName(id.Prefix(), sessionValue)}
+	if mapped.Mode == "" {
+		mapped.Mode = r.cfg.Mode
+	}
+	auth := &verifiedIdentity{registry: r, principal: *principal, group: group, mapped: mapped, roleSessionName: sessionName(id.Prefix(), sessionValue)}
 	return context.WithValue(ctx, verifiedKey{}, auth), nil
 }
 
@@ -354,7 +371,7 @@ func (r *Registry) buildTenant(ctx context.Context, a *verifiedIdentity) (*Tenan
 	if ctx.Err() != nil {
 		return nil, errInitTimeout
 	}
-	provider, err := r.newProviderFn(a.sessionValue, a.mapped.RoleArn)
+	provider, err := r.newProviderFn(a.roleSessionName, a.mapped.RoleArn)
 	if err != nil {
 		return nil, errors.New("assume role credential provider unavailable")
 	}
@@ -384,7 +401,11 @@ func (r *Registry) buildTenant(ctx context.Context, a *verifiedIdentity) (*Tenan
 		opts = append(opts, dataagent.WithWorkspaceID(workspace))
 	}
 	t.Client = dataagent.NewClient(t.snapshot, r.cfg.Region, opts...)
-	root, dir, err := openTenantRoot(r.cfg.SessionsDir, t.Key)
+	version := 2
+	if a.principal.UpstreamAgentID != "" {
+		version = 3
+	}
+	root, dir, err := openTenantRoot(r.cfg.SessionsDir, t.Key, version)
 	if err != nil {
 		return t, err
 	}
@@ -494,9 +515,9 @@ func (r *Registry) Close() error {
 }
 
 // Retain the renewable default SDK provider. STS timeouts are milliseconds.
-func (r *Registry) newRoleProvider(sessionValue, roleArn string) (credential.Credential, error) {
+func (r *Registry) newRoleProvider(roleSessionName, roleArn string) (credential.Credential, error) {
 	return &rotatingRoleProvider{base: r.base, build: func(base *dataagent.Credential) (credential.Credential, error) {
-		conf := new(credential.Config).SetType("ram_role_arn").SetAccessKeyId(base.AccessKeyID).SetAccessKeySecret(base.AccessKeySecret).SetSecurityToken(base.SecurityToken).SetRoleArn(roleArn).SetRoleSessionName(sessionName(r.cfg.Identity.Prefix(), sessionValue)).SetRoleSessionExpiration(r.cfg.STS.SessionExpiration).SetSTSEndpoint(r.cfg.STSEndpoint()).SetConnectTimeout(5000).SetTimeout(10000)
+		conf := new(credential.Config).SetType("ram_role_arn").SetAccessKeyId(base.AccessKeyID).SetAccessKeySecret(base.AccessKeySecret).SetSecurityToken(base.SecurityToken).SetRoleArn(roleArn).SetRoleSessionName(roleSessionName).SetRoleSessionExpiration(r.cfg.STS.SessionExpiration).SetSTSEndpoint(r.cfg.STSEndpoint()).SetConnectTimeout(5000).SetTimeout(10000)
 		return credential.NewCredential(conf)
 	}}, nil
 }

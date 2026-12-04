@@ -112,6 +112,7 @@ type callRecord struct {
 	id       string
 	tool     string
 	caller   string
+	identity string
 	start    time.Time
 	stage    string
 	upstream *dataagent.RequestIDs
@@ -133,10 +134,13 @@ func (s *Server) startToolCall(ctx context.Context, req mcp.CallToolRequest) *ca
 		stage:  "tool",
 	}
 
+	if p := tenant.PrincipalFromContext(ctx); p != nil && p.UpstreamAgentID != "" {
+		rec.identity = fmt.Sprintf(" upstream_agent=%s role_source=default_role", quoteForLog(p.UpstreamAgentID))
+	}
 	if s.reqLog >= RequestLogFull {
-		log.Printf("[req:%s] -> %s caller=%s args=%s", rec.id, rec.tool, rec.caller, formatArgs(req.GetArguments()))
+		log.Printf("[req:%s] -> %s caller=%s%s args=%s", rec.id, rec.tool, rec.caller, rec.identity, formatArgs(req.GetArguments()))
 	} else {
-		log.Printf("[req:%s] -> %s caller=%s", rec.id, rec.tool, rec.caller)
+		log.Printf("[req:%s] -> %s caller=%s%s", rec.id, rec.tool, rec.caller, rec.identity)
 	}
 	return rec
 }
@@ -154,13 +158,13 @@ func (r *callRecord) finish(res *mcp.CallToolResult, err error) {
 	case res != nil && res.IsError:
 		outcome = "tool_error"
 	}
-	detail := ""
+	detail := r.identity
 	if outcome != "ok" {
 		kind := "tool_failure"
 		if err != nil {
 			kind = diagnosticErrorKind(err)
 		}
-		detail = fmt.Sprintf(" stage=%s error=%s", r.stage, kind)
+		detail += fmt.Sprintf(" stage=%s error=%s", r.stage, kind)
 	}
 	if r.upstream != nil {
 		requests := r.upstream.LogSnapshot()
@@ -367,7 +371,7 @@ func newRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (s *Server) logGatewayCall(spec gatewayToolSpec, caller *tenant.GatewayCaller, result gatewayEnvelope, started time.Time) {
+func (s *Server) logGatewayCall(ctx context.Context, spec gatewayToolSpec, caller *tenant.GatewayCaller, result gatewayEnvelope, started time.Time) {
 	if s.reqLog == RequestLogOff {
 		return
 	}
@@ -380,7 +384,11 @@ func (s *Server) logGatewayCall(spec gatewayToolSpec, caller *tenant.GatewayCall
 	if result.Error != nil {
 		code = result.Error.Code
 	}
-	log.Printf("[req:%s] gateway tool=%s action=%s caller=%s group=%s role=%s status=%s code=%s upstream_request_id=%s duration=%s",
-		quoteForLog(result.RequestID), quoteForLog(spec.name), quoteForLog(spec.action), quoteForLog(identity), quoteForLog(group), quoteForLog(role),
+	verified := ""
+	if p := tenant.PrincipalFromContext(ctx); p != nil && p.UpstreamAgentID != "" {
+		verified = fmt.Sprintf(" upstream_agent=%s principal_id=%s role_source=default_role", quoteForLog(p.UpstreamAgentID), quoteForLog(p.ID))
+	}
+	log.Printf("[req:%s] gateway tool=%s action=%s caller=%s group=%s role=%s%s status=%s code=%s upstream_request_id=%s duration=%s",
+		quoteForLog(result.RequestID), quoteForLog(spec.name), quoteForLog(spec.action), quoteForLog(identity), quoteForLog(group), quoteForLog(role), verified,
 		quoteForLog(result.Status), quoteForLog(code), quoteForLog(result.UpstreamRequestID), time.Since(started).Round(time.Millisecond))
 }
