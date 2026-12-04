@@ -14,8 +14,8 @@
 4. 文件尺寸预算（utf-8 字节数）；
 5. 指标引用交叉校验（gates[].metrics 与 metrics_deps[].id 在 metrics/ 目录存在）；
 6. report/ 目录结构（存在时 text_report.md / web_report/ 至少其一，主题包三件齐全）；
-7. 报告联动契约 R1/R2/R3/R4（metrics.jsonl 覆盖、fill_guide.md 与 text_report.md 来源记号闭合、
-   直读源文件闭合到 deliverables；metrics.jsonl 存在时输出例外通道提醒 WARN）；
+7. 报告联动契约 R1/R2/R3/R4（模板取数名闭合到必执行 metric_name、禁止内置 metrics.jsonl、
+   fill_guide.md 与 text_report.md 来源记号闭合、直读文件闭合到 deliverables / cell 闭合到指标）；
 8. web_report/ 主题模板包逐个调用 validate_template.py 机器校验；
 9. objective 依赖 DAG（frontmatter 顶层 depends_on：整数列表/order 存在/无自引用/无环，
    违规一律 WARN 不 FAIL——字段可选，存量包无此字段不受影响）。
@@ -33,6 +33,14 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from validate_template import (
+    MetricCatalog,
+    collect_template_metric_names,
+    direct_read_cell_names,
+    has_dynamic_metric_access,
+    load_required_metrics,
+)
+
 try:
     import yaml
 except ImportError:  # pragma: no cover
@@ -48,7 +56,7 @@ SOURCE_MARK_RE = re.compile(r"objective_(\d+)\s*/\s*(G\d+)")
 # 直读源文件记号：直读：{文件名}（与来源记号同一行，形如 来源：objective_N/G<id>（直读：xx.csv））；
 # 英文包记号：Direct read: {filename}。文件名要求带扩展名（file: 源仅支持 csv/xls/xlsx），
 # 避免把行文「已标记可直读：优先输出…」误判为记号
-DIRECT_READ_FILE_RE = re.compile(r"(?:直读|direct[ _-]read)[：:]\s*([^\s）)，,]+\.[A-Za-z0-9]+)", re.IGNORECASE)
+DIRECT_READ_FILE_RE = re.compile(r"(?:直读|direct[ _-]read)[：:]\s*(?!`?cell:)([^\s）)，,]+\.[A-Za-z0-9]+)", re.IGNORECASE)
 # schema 直读标记键（x-direct-read-allowed），用于标记/记号匹配性 WARN
 DIRECT_READ_MARKER = "x-direct-read-allowed"
 
@@ -67,7 +75,7 @@ GATE_CORE_KEYS = {"id", "type", "title", "check", "severity"}
 CONTRACT_KNOWN_KEYS = {"contract_version", "gates", "metrics_deps", "deliverables", "depends_on"}
 
 WEB_REPORT_REQUIRED_FILES = ("manifest.toml", "schema.json", "template.html")
-SCHEMA_RESERVED_KEYS = {"metrics"}
+SCHEMA_RESERVED_KEYS = {"metrics", "__jarvis_metrics__"}
 
 
 @dataclass
@@ -91,8 +99,6 @@ class ObjectiveData:
     """单个 objective 的联动校验素材（按文件名 order 索引）。"""
 
     gate_ids: set[str] = field(default_factory=set)
-    report_metrics: set[str] = field(default_factory=set)  # 来自 gates[].ext.report_metrics
-    metric_refs: set[str] = field(default_factory=set)
     depends_on: list[int] = field(default_factory=list)  # frontmatter 顶层依赖声明（仅收合法整数项）
     deliverables: dict[str, bool] = field(default_factory=dict)  # 落盘文件名 → 是否声明 columns
 
@@ -294,7 +300,7 @@ def collect_metric_refs(data: dict) -> set[str]:
 
 
 def collect_objective_data(data: dict) -> ObjectiveData:
-    obj = ObjectiveData(metric_refs=collect_metric_refs(data))
+    obj = ObjectiveData()
     gates = data.get("gates")
     if isinstance(gates, list):
         for gate in gates:
@@ -302,9 +308,6 @@ def collect_objective_data(data: dict) -> ObjectiveData:
                 continue
             if isinstance(gate.get("id"), str):
                 obj.gate_ids.add(gate["id"])
-            ext = gate.get("ext")
-            if isinstance(ext, dict) and isinstance(ext.get("report_metrics"), list):
-                obj.report_metrics.update(m for m in ext["report_metrics"] if isinstance(m, str))
     depends_on = data.get("depends_on")
     if isinstance(depends_on, list):
         obj.depends_on = [d for d in depends_on if isinstance(d, int) and not isinstance(d, bool)]
@@ -472,22 +475,6 @@ def load_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def iter_metric_names(metrics_path: Path) -> list[str]:
-    """逐行解析 metrics.jsonl 取 name（非法行跳过，由 validate_template.py 负责判 FAIL）。"""
-    names: list[str] = []
-    for line in metrics_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-            names.append(obj["name"])
-    return names
-
-
 def count_direct_read_markers(schema: dict) -> int:
     """统计 schema 中 x-direct-read-allowed 标记节点数（properties/items 递归）。"""
     count = 0
@@ -502,15 +489,13 @@ def count_direct_read_markers(schema: dict) -> int:
     return count
 
 
-def check_report_linkage(skill_dir: Path, objectives_data: dict[int, ObjectiveData], report: Report) -> None:
+def check_report_linkage(skill_dir: Path, objectives_data: dict[int, ObjectiveData], report: Report) -> list[str]:
     """报告联动契约 R1/R2/R3/R4：报告需要的素材必须能溯源到某个 objective 的门禁产出。"""
     report_dir = skill_dir / "report"
     if not report_dir.is_dir():
         report.check("报告联动契约（R1/R2/R3/R4）", True, "无 report/ 目录，跳过")
-        return
+        return []
 
-    all_metric_refs = set().union(*(o.metric_refs for o in objectives_data.values()), set())
-    all_report_metrics = set().union(*(o.report_metrics for o in objectives_data.values()), set())
     problems: list[str] = []
 
     def mark_exists(order: int, gate_id: str) -> bool:
@@ -525,31 +510,38 @@ def check_report_linkage(skill_dir: Path, objectives_data: dict[int, ObjectiveDa
             problems.append(f"{rule}：{label} 来源记号指向不存在的 objective/gate：{broken}")
         return len(marks)
 
-    # R1：metrics.jsonl 每个 name 必须被某 objective 的指标引用或 ext.report_metrics 覆盖；
-    # metrics.jsonl 为例外通道（独立于分析链路的第二数据通道），存在即提醒确认必要性
-    for theme in list_theme_dirs(skill_dir):
-        metrics_path = theme / "metrics.jsonl"
-        if not metrics_path.is_file():
-            continue
-        report.warn(
-            f"R1：web_report/{theme.name}/metrics.jsonl 为例外通道（独立于分析链路的第二数据通道）："
-            f"确认系用户点名实时查库/全量明细需求，且各 metric 口径与归属门禁一致"
-        )
-        uncovered = [
-            name
-            for name in iter_metric_names(metrics_path)
-            if not ((METRIC_ID_RE.match(name) and name in all_metric_refs) or name in all_report_metrics)
-        ]
-        if uncovered:
+    themes = list_theme_dirs(skill_dir)
+    catalog = load_required_metrics(skill_dir) if themes else MetricCatalog()
+    metric_problems = catalog.problems
+    for problem in metric_problems:
+        report.check("技能指标定义", False, problem)
+    consumed: set[str] = set()
+    for theme in themes:
+        if (theme / "metrics.jsonl").exists():
+            problems.append(f"R1：web_report/{theme.name}/metrics.jsonl 禁止出现在技能内置模板中")
+        referenced = collect_template_metric_names(theme)
+        consumed.update(referenced)
+        html_path = theme / "template.html"
+        html = html_path.read_text(encoding="utf-8") if html_path.is_file() else ""
+        if has_dynamic_metric_access(html):
+            report.warn(f"R1：web_report/{theme.name} 存在动态指标索引，静态校验无法确认其取数名")
+        missing = sorted(referenced - catalog.required - catalog.invalid_names)
+        if missing and catalog.names_complete:
             problems.append(
-                f"R1：web_report/{theme.name}/metrics.jsonl 以下 metric 未被任何 objective 门禁覆盖"
-                f"（metrics_deps/gates[].metrics 或 gates[].ext.report_metrics）：{uncovered}"
+                f"R1：web_report/{theme.name} 取数名未匹配 required_execution: true 的 metric_name / name：{missing}"
             )
+    if catalog.names_complete:
+        for name in sorted(catalog.required - catalog.invalid_names - consumed):
+            report.warn(f"R1：必执行指标未被任何模板读取：{name}")
 
     # R2 + R4：fill_guide 来源标注与直读源文件闭合（同一循环，schema/guide 各读一次）
     for theme in list_theme_dirs(skill_dir):
         schema = load_json(theme / "schema.json")
-        props = [k for k in (schema or {}).get("properties", {}) if k not in SCHEMA_RESERVED_KEYS]
+        schema_props = (schema or {}).get("properties") or {}
+        reserved = sorted(SCHEMA_RESERVED_KEYS & schema_props.keys())
+        if reserved:
+            problems.append(f"web_report/{theme.name}/schema.json 不得声明保留键：{reserved}")
+        props = [k for k in schema_props if k not in SCHEMA_RESERVED_KEYS]
         guide_path = theme / "fill_guide.md"
         guide = guide_path.read_text(encoding="utf-8") if guide_path.is_file() else ""
         if guide:
@@ -571,10 +563,11 @@ def check_report_linkage(skill_dir: Path, objectives_data: dict[int, ObjectiveDa
         # R4：直读记号与来源记号同行、文件闭合到所标 objective 的 deliverables
         read_mark_count = 0
         for line in guide.splitlines():
+            cells = direct_read_cell_names(line)
             files = DIRECT_READ_FILE_RE.findall(line)
-            if not files:
+            if not files and not cells:
                 continue
-            read_mark_count += len(files)
+            read_mark_count += len(files) + len(cells)
             mark = SOURCE_MARK_RE.search(line)
             if mark is None:
                 problems.append(
@@ -614,10 +607,12 @@ def check_report_linkage(skill_dir: Path, objectives_data: dict[int, ObjectiveDa
         if total == 0:
             report.warn("R3：report/text_report.md 通篇无任何 来源：objective_N/G<id> 标注")
 
-    report.check("报告联动契约（R1/R2/R3/R4）", not problems, "；".join(problems) or "联动引用全部闭合")
+    if problems or not metric_problems:
+        report.check("报告联动契约（R1/R2/R3/R4）", not problems, "；".join(problems) or "联动引用全部闭合")
+    return metric_problems
 
 
-def check_web_report_templates(skill_dir: Path, report: Report) -> None:
+def check_web_report_templates(skill_dir: Path, report: Report, metric_problems: list[str] | None = None) -> None:
     """逐主题调用同目录 validate_template.py 做模板包机器校验。"""
     themes = list_theme_dirs(skill_dir)
     if not themes:
@@ -628,6 +623,8 @@ def check_web_report_templates(skill_dir: Path, report: Report) -> None:
         report.check("web_report 模板包机器校验", False, f"校验器缺失：{validator}")
         return
     problems: list[str] = []
+    already_reported = {f"[fail] {message}" for message in metric_problems or []}
+    failed_themes = 0
     for theme in themes:
         proc = subprocess.run(
             [sys.executable, str(validator), str(theme)],
@@ -635,15 +632,20 @@ def check_web_report_templates(skill_dir: Path, report: Report) -> None:
             text=True,
         )
         if proc.returncode != 0:
+            failed_themes += 1
             output = (proc.stdout + proc.stderr).strip()
             fails = [line for line in output.splitlines() if line.startswith("[fail]")]
-            summary = "；".join(fails) if fails else output[-300:]
+            new_fails = [line for line in fails if line not in already_reported]
+            if fails and not new_fails:
+                continue
+            summary = "；".join(new_fails) if new_fails else output[-300:]
             problems.append(f"web_report/{theme.name} 退出码 {proc.returncode}：{summary}")
-    report.check(
-        "web_report 模板包机器校验",
-        not problems,
-        "；".join(problems) or f"{len(themes)} 个主题全部通过 validate_template.py",
-    )
+    if problems or not failed_themes:
+        report.check(
+            "web_report 模板包机器校验",
+            not problems,
+            "；".join(problems) or f"{len(themes)} 个主题全部通过 validate_template.py",
+        )
 
 
 def main() -> int:
@@ -664,8 +666,8 @@ def main() -> int:
     check_size_budget(skill_dir, report)
     check_metric_cross_refs(skill_dir, refs, report)
     check_report_structure(skill_dir, report)
-    check_report_linkage(skill_dir, objectives_data, report)
-    check_web_report_templates(skill_dir, report)
+    metric_problems = check_report_linkage(skill_dir, objectives_data, report)
+    check_web_report_templates(skill_dir, report, metric_problems)
 
     for ok, name, detail in report.results:
         mark = "PASS" if ok else "FAIL"

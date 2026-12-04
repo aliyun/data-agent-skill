@@ -1,0 +1,10 @@
+{
+  "report_month": "202512",
+  "sales_rows": [{"monthly_sales": 100000}],
+  "__jarvis_metrics__": {
+    "Monthly Sales Volume": {
+      "columns": ["monthly_sales"],
+      "data": [[100000]]
+    }
+  }
+}

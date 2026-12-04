@@ -102,6 +102,12 @@ Three metric types: **direct** (a single measure, e.g. actual sales) / **ratio**
 - The filename must be `metrics/METRIC-NNN.yaml`;
 - The `metric_id` in the body must match the filename; references from objectives, approach, and other files must match the filename verbatim.
 
+### Parsing and Execution Boundaries
+
+Prefer one YAML mapping per file. Frontmatter + YAML body separated by `---` is also accepted, optionally wrapped as a whole in a Markdown fence: mapping documents merge into **one metric record**, with later keys overriding earlier keys, not multiple independent metrics. The runtime and validators scan all `.yaml` / `.yml` files recursively under `metrics/`; new manuals and objective ID references still use `metrics/METRIC-NNN.yaml`.
+
+The retrieval name is the first non-empty string in `metric_name`, then `name`, with outer whitespace trimmed and internal spacing/punctuation retained. Author `metric_name`; if `name` is also present, both must agree. Retrieval names must be unique across all scanned files. `required_execution: true` requires a non-empty string `sql_template` after removing an optional SQL fence; otherwise the platform does not register the metric and validation fails. This checks presence, not SQL syntax or successful execution.
+
 ### Complete YAML Skeleton (ratio metric example)
 
 ```yaml
@@ -139,7 +145,8 @@ parameters:
 | Field | Required | Description |
 |---|---|---|
 | metric_id | required | `METRIC-NNN`, must match the filename |
-| metric_name | required | Business name of the metric (e.g. "Sales Achievement Rate") |
+| metric_name | required | Business name and session-unique retrieval key, preserved verbatim; Chinese, spaces, ×, and full-width parentheses are allowed |
+| required_execution | required for report reads by metric name | Boolean `true`: the skill metric must execute and supply the DATA result consumed by the report |
 | type | required | One of: direct / ratio / derived |
 | format | required | Display format, e.g. percentage / amount / quantity |
 | definition | required | One-sentence definition including the verdict baseline (e.g. "= 1.0 means exactly met") |
@@ -154,6 +161,24 @@ parameters:
 | parameters | as needed | Template parameter list, `{name, example, description}` |
 | derived_formula | required for derived | The derived metric's formula |
 | cross_table | required for cross-table | `{no_join: true, align_dimensions: [alignment dimensions]}` |
+
+### Report Consumption and Required Execution
+
+Numbers prefer `$read` of objective outputs. If the template reads by metric name (JS `M["Sales Achievement Rate"]`, `<jarvis-metric name="Sales Achievement Rate">`, or `$read` from `cell:DATA-Sales Achievement Rate`), the corresponding `metrics/METRIC-NNN.yaml` must declare `required_execution: true`. `metric_id` remains the manual-reference ID; `metric_name` is the original business name and the unique retrieval key within the session. Do not add a separate key field, normalize the name, or require English renaming. Two metrics must not compete for the same session retrieval name.
+
+Metadata excerpt to add to an existing manual (retain its complete definition and business SQL):
+
+```yaml
+metric_id: METRIC-016
+metric_name: Sales Achievement Rate
+required_execution: true
+```
+
+Prefer marked `$read cell:DATA-<metric_name>` with the fill_guide source declaration; efficiency-first JS may consume `M["original metric name"]` from the engineering-injected namespace, where `M = D.__jarvis_metrics__ || {}`. Both consume the same required-execution DATA result, not a report-time second SQL query. R1 requires exact name matching; a required-execution metric not consumed by the report is WARN. Objective file direct-read does not require migration to required-execution metrics; the existing examples remain valid.
+
+Literal JS indices and explicit `cell:DATA` sources allow static name matching. Dynamic indices such as `M[names[i]]` or `M?.[names[i]]` are WARN: static validation cannot confirm those names, and zero recognized names must not be reported as a match PASS. A required metric unused by all templates remains WARN; valid objective file direct-read is not FAIL. Metric-definition errors are reported once per file. If parsing leaves names unknown, skip unmatched-name diagnostics; when a known metric lacks SQL, suppress only its cascading mismatch and retain unrelated wrong-name errors.
+
+For SQL parameters, the platform first attempts LLM batch parameter completion from the request/context; only failed completion may leave a literal placeholder. Explicit `{param:value}` input is helpful but is not the sole substitution mechanism; other input formats do not guarantee zero rows. Keep parameter names, examples, and date formats explicit, and verify the resolved query/result.
 
 ### Metric Manual Key Rules (all mandatory)
 

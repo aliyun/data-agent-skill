@@ -15,7 +15,6 @@ report/
       schema.json                    # 必需：LLM 填充契约
       template.html                  # 必需：自包含渲染器
       fill_guide.md                  # 强烈建议：逐字段填充指引 + 来源标注 + 直读记号
-      metrics.jsonl                  # 可选：固定指标 SQL，工程直出（例外通道）
       sample_data.json               # 可选：预览/回归用样例数据
 ```
 
@@ -59,42 +58,22 @@ text_report.md 是**提炼后的机器可校验文字报告要求**，纯 Markdo
 
 ## 联动契约（R1/R2/R3/R4，机器可校验）
 
-联动契约保证：**报告需要的所有图 / 表 / 指标 / 素材，必须由分析阶段各 objective 的门禁产出覆盖**。联动信息就地声明在 objective frontmatter 内，不改 contract_version。`ext.report_metrics` 是门禁标准五字段（id / type / title / check / severity）之外**唯一带结构化消费的例外键**（validate_skill.py 的 R1 校验消费；平台工程不解析，仅随门禁整块透传）：仅在下述报告联动场景需要时写，不要借 ext 承载其他内容（validate_skill.py 会对 ext 输出一条透传提醒 WARN，属预期，不影响校验通过）。
+联动契约保证：**报告需要的所有图 / 表 / 指标 / 素材均有分析阶段来源**。objective 门禁与文件 deliverables 保留既有契约；必执行指标声明放在 `metrics/METRIC-NNN.yaml`，不改 objective contract_version。`ext.report_metrics` 不再是 R1 权威，新报告联动不要新增该键；存量门禁扩展键仅保留平台透传兼容。
 
-**数据源基调**：合并产出时模板数字优先经 $read 直读 objective 落盘产物（R4 保障），metrics.jsonl SQL 直出仅作为用户点名实时查库 / 全量明细形式化的例外通道（R1 保障）——它独立于分析链路，存在口径漂移与占位符静默空数据两条固有限制（见 references/web-report-template_zh.md 6.4）。模板包内出现 metrics.jsonl 时校验脚本输出一条例外通道提醒 WARN，属预期。
-
-### ext.report_metrics 键约定
-
-某条门禁的产出被网页报告 metrics.jsonl 中的 metric 消费、且该 metric 的 name 不是 `METRIC-NNN` 形式时，在该门禁的 ext 中声明：
-
-```yaml
-gates:
-  - id: G1
-    type: table
-    title: 达成率数值表
-    check: |-
-      输出包含 12 个月份行、3 个固定列（月份 / 报告数值 / 取数口径）。
-    metrics: [METRIC-003]
-    ext:
-      report_metrics: [monthly_achievement_trend, region_achievement_detail]
-```
-
-含义：metrics.jsonl 中 name 为 `monthly_achievement_trend`、`region_achievement_detail` 的两个 metric，其 SQL 口径由本门禁的产出物负责验证与覆盖。
-
-注意：`ext.report_metrics` 声明的是**本条门禁产物所消费的报告基础数据源**，metrics.jsonl 中对应 metric 的 SQL 只需产出基础列；门禁产物中的衍生列（环比、占比、客单价等均值类派生值）由执行 Agent 在 SQL 结果上按正文数值清单口径补算得到。因此两者并非 1:1 列对应关系，不应期望 SQL 直出门禁要求的全部列。
+**数据源基调**：数字优先 `$read` objective 产物，文件源由 R4 保障。按指标名取数须消费技能必执行指标，优先用已标记的 `$read cell:DATA-<metric_name>`，效率优先时可用 `M["原始指标名"]` 读取 `D.__jarvis_metrics__ || {}`。两者消费同一份 DATA 结果，不是第二查询通道。内置模板禁止 metrics.jsonl（新规范 FAIL，不代表现平台拒载）；无技能独立包仅保留不推荐的兼容兜底，仍推荐合并产出。
 
 ### R1 网页指标联动
 
-`report/web_report/<theme>/metrics.jsonl` 每个 metric 的 `name` 必须被覆盖，匹配优先级：
+收集模板 JS（`M["原始指标名"]`）、`<jarvis-metric name="原始指标名">` 与 cell 声明（fill_guide 或读取指令中的 `cell:DATA-<metric_name>`）使用的每个字面取数名。名称必须**精确匹配**技能手册的 `metric_name`，且该手册 `required_execution` 为布尔值 `true`：
 
-- (a) name 即 `METRIC-NNN` 形式，且出现在某 objective 的 `metrics_deps` 或 `gates[].metrics` 中；
-- (b) 某 objective 的门禁声明 `ext.report_metrics: [<name>, ...]` 包含该 name。
+- 无对应手册、名称重复歧义、required_execution 缺失或为 false → **FAIL**；
+- 必执行指标无报告消费者 → **WARN**（逐条确认，可能有意仅供分析使用）。
 
-两者皆无 → **FAIL**。metrics.jsonl 为例外通道（见上文数据源基调），使用时逐 metric 满足本联动。
+`metric_name` 即业务名与会话内唯一取数键，允许中文、空格、×、全角括号。`metric_id` 仍为手册引用 ID，不是报告取数的替代键；不新增键字段、不要求英文改名。objective/gate 来源记号仍说明归属并须真实存在（R2），不能代替必执行声明。仅用 objective 文件直读无需改为必执行指标。
 
 ### R2 网页字段联动
 
-`schema.json` 每个非保留顶层字段（排除 `metrics`）必须在 `fill_guide.md` 中标注来源 objective（统一记号 `来源：objective_N/G<id>`）。校验脚本正则提取记号并校验被引用的 objective 文件与 gate id 真实存在：
+`schema.json` 每个顶层字段（编写规范要求 `properties` 不得声明 `metrics` 或 `__jarvis_metrics__`）必须在 `fill_guide.md` 中标注来源 objective（统一记号 `来源：objective_N/G<id>`）。校验脚本正则提取记号并校验被引用的 objective 文件与 gate id 真实存在：
 
 - 字段在 fill_guide.md 中无来源标注 → **WARN**；
 - 标注指向不存在的 objective/gate → **FAIL**。
@@ -121,20 +100,28 @@ gates:
 - 该 deliverable 未声明 `columns` 列名清单 → **WARN**（直读源文件无列名契约，格式锁不完整）；
 - schema 含 `x-direct-read-allowed` 标记而 fill_guide 通篇无直读记号 → **WARN**。
 
-被直读消费的 deliverable 还必须满足**四锁**格式契约（文件名 / 列名 / 形状 / 格式锁死），写法见 references/web-report-template_zh.md 第五节与 references/objective-contract_zh.md「deliverables 条目字段」；这是 R4 存在的原因——直读的稳定性完全等于源文件格式的稳定性。
+**cell 源分支（R1，非文件 deliverable）**：
+
+```
+来源：objective_1/G1（直读：cell:DATA-实销达成率）
+```
+
+新记号为 `直读：cell:DATA-<metric_name>`，与 objective/gate 来源同行（英文 `Direct read: cell:DATA-<metric_name>`）。只去掉字面前缀 `cell:DATA-`，剩余名称按 R1 精确匹配 `required_execution: true` 技能指标。来源门禁须存在；schema 字段须带 `x-direct-read-allowed`，fill_guide 写明 orient/列对照。cell 源不查 `deliverables[].file`，不虚构文件或文件名锁；列名/形状契约来自 DATA 结果。
+
+被直读消费的文件 deliverable 还必须满足**四锁**格式契约（文件名 / 列名 / 形状 / 格式锁死），写法见 references/web-report-template_zh.md 第五节与 references/objective-contract_zh.md「deliverables 条目字段」；这是 R4 存在的原因——直读的稳定性完全等于源文件格式的稳定性。
 
 ## 反推流程：先定报告，回补门禁
 
-报告需求物与门禁的正确编写顺序是**反推**：先定稿报告需求物（text_report.md / 网页模板包），再回头核对、补充各 objective 的 gates（含 ext.report_metrics）与 deliverables，直到 R1-R4 闭合。
+报告需求物与门禁的正确编写顺序是**反推**：先定稿报告需求物（text_report.md / 网页模板包），再回头核对、补充各 objective 的 gates、必执行指标消费关系与 deliverables，直到 R1-R4 闭合。
 
 逐步方法：
 
-1. **列全报告素材**：通读 text_report.md 素材清单、metrics.jsonl 全部 name、schema.json 全部非保留字段与直读标记，汇成一张「报告素材 → 期望来源」清单；
+1. **列全报告素材**：通读 text_report.md 素材清单、JS / jarvis-metric / cell 全部取数名、schema.json 全部字段与直读标记，汇成一张「报告素材 → 期望来源」清单；
 2. **逐项找归属**：每项素材找到应产出它的 objective——按分析计划语义判断哪个目标天然产出该素材；找不到归属时说明分析计划有缺口，需新增 objective 或扩展某个 objective 的范围；
 3. **核对门禁覆盖**：检查归属 objective 的现有 gates 是否已覆盖该素材的规格（行列、口径、判定标准）；未覆盖则补门禁或改写既有门禁的 check；**数字 / 大表素材按数据源基调优先走直读**——为该素材补齐 deliverable 与四锁格式契约（文件名 / 列名 / 形状 / 格式），而非引入 metric；
-4. **补联动声明**：metric 类素材按 R1 补 `gates[].metrics`（METRIC-NNN 形式）或 `ext.report_metrics`（自由命名）；直读类素材按 R4 在 fill_guide 补直读记号，并核对 deliverables 四锁在位；落盘文件类素材同步核对 deliverables 声明；
+4. **补联动声明**：按指标名消费时在对应手册声明 `required_execution: true`，按 R1 精确核对 `metric_name`；cell 直读补同行 `直读：cell:DATA-<metric_name>` 与 schema 标记；文件直读保留 R4 记号及 deliverables 四锁；
 5. **回填来源记号**：把每项素材的最终归属写回 text_report.md 素材清单与 fill_guide.md 字段说明（直读字段同行追加直读记号）；
-6. **跑脚本闭合**：运行 validate_skill.py，R1-R4 相关 FAIL/WARN 逐条清零。
+6. **跑脚本闭合**：运行 validate_skill.py（带技能指标校验需 PyYAML），修复全部 R1-R4 FAIL，逐条确认 WARN；随附校验器尚未实现的新规范检查须人工补验。
 
 ### 反推示例
 
@@ -142,7 +129,7 @@ gates:
 
 - 找归属：达成率分析属于 objective_1（月度达成健康度诊断）；
 - 核对门禁：objective_1 现有 G1（数值表）、G2（判定结论），**没有覆盖趋势图素材的门禁**；
-- 补门禁：在 objective_1 正文「## 图表方法论」补一段该图的规格与画图思路，并在 frontmatter 补充对应素材的产出保障——若趋势数据同时被网页报告的 metric `monthly_achievement_trend` 消费，则在负责产出该数据的门禁（如 G1）上补 `ext.report_metrics: [monthly_achievement_trend]`，并核对 deliverables 含趋势数据落盘文件；
+- 补门禁：在 objective_1 正文「## 图表方法论」补一段该图的规格与画图思路，并在 frontmatter 补充对应素材的产出保障——若网页模板直读趋势文件，核对 deliverables 含该文件且四锁齐全；仅当模板按指标名取数时，才在对应手册声明 required_execution，并按 R1 精确匹配原始 metric_name；
 - 回填记号：第 2 章素材清单该项标注 `来源：objective_1/G1`；
 - 跑脚本确认 R1/R3 闭合。
 
@@ -155,7 +142,7 @@ gates:
 完整 quest 技能包结构，但分析层约束最小化——**几乎无分析约束，只锁产物契约**：
 
 - **objectives/**：一个或少数几个「数据供给」目标。门禁只锁产物文件的结构契约（文件名 / 列名 / 行粒度 / 形状 / 格式四锁），**禁止**规定分析方法、拆解思路、指标计算过程——"怎么取数由执行者自行决定，落盘长这样"；
-- **metrics/**：按需——仅当模板存在需要口径沉淀的指标时创建；纯结构供给可无指标（objectives 的 metrics_deps 填 `[]`）；
+- **metrics/**：按需——仅文件结构供给可无指标（metrics_deps 填 `[]`）；JS / jarvis-metric / cell 按指标名读取时必须有对应 `required_execution: true` 手册，保留业务口径与原始 metric_name；极简壳仍禁止 metrics.jsonl；
 - **tables/**：仍按工作流第 1 步沉淀表手册（数据事实底座不可省，直读文件毕竟由分析产生）；
 - **report/web_report/<theme_id>/**：模板包本体，按 references/web-report-template_zh.md 制作；
 - **SKILL.md / approach.md**：总纲说明本技能为报告数据供给用途，正文从简。
@@ -182,7 +169,7 @@ deliverables:
 
 - check 措辞仍是精确到可机器校验的结构约束；「分析方法自由」的意图写进正文「## 分析思路」节；
 - 正文「## 数值清单」退化为列语义说明（每列是什么意思、供模板哪个字段消费），不规定过滤 / 聚合过程；模板确需口径边界（时间范围、判定基准）时作为要求写明；
-- 模板侧每个直读字段按 R4 记号回指壳内 objective 的 deliverable，形成闭环。
+- 文件直读按 R4 回指壳内 objective 的 deliverables；cell 直读按 R1 闭合到必执行指标，同行注明 objective/gate 来源，不虚构文件。
 
 ## 与既有规范的衔接
 

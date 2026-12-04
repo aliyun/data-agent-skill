@@ -1,0 +1,3 @@
+report_schema = "standalone"
+schema_version = "1"
+description = "当月销量必执行指标正例：按报告月取全渠道、全部曲目，经 cell:DATA-当月销量 直读；同份 DATA 可从 __jarvis_metrics__ 读取，无 metrics.jsonl。"

@@ -38,7 +38,7 @@ A complete quest skill package directory looks like:
 ## Skill Name (name)
 
 - Must be a slug: only letters, digits, hyphens, and underscores, i.e. must fully match `^[a-zA-Z0-9_-]+$`;
-- Chinese topics must be translated or transliterated into English (e.g. "music-retail sales analysis" → `music-retail-sales-analysis`);
+- Chinese skill-directory topics must be translated or transliterated into English (e.g. "music-retail sales analysis" → `music-retail-sales-analysis`); this slug rule does not apply to metric `metric_name`, which preserves the original business name (Chinese, spaces, ×, and full-width parentheses allowed);
 - Overly generic names (such as `analysis`, `skill`) are forbidden; the name must reflect the concrete business scenario;
 - The skill name is also the skill package directory name; the name field must match the directory name verbatim.
 
@@ -68,6 +68,8 @@ Each virtual_tables entry points to a definition file under tables/. The definit
   - `source_sql` holds the complete SELECT; filter conditions go into the SQL WHERE;
   - filling `row_filter` as well is forbidden;
   - `columns` here is pure descriptive metadata and must correspond one-to-one with the SELECT output columns.
+
+**指定隐藏表（replace_tables）**：两种形态均支持。`replace_source: true` 时可声明 `replace_tables: [orders]`，只隐藏列出的物理表，保留 SQL 引用的其余表；未指定时隐藏全部底表，`[]` 不隐藏任何表。`replace_source: false` 时禁止配置此字段，列表不能含空白表名或虚拟表自身。匹配不区分大小写，仅隐藏集合不再解析底表，schema 拉取、权限和 SQL 展开仍使用真实底表；`visibility: virtual_only` 仍优先隐藏全部物理表。
 
 **Data source binding (bind_datasource)**: in single-datasource sessions it may be omitted and the session's only data source is bound automatically; in multi-datasource sessions the definition file must fill in `bind_datasource` with the db_name (or instance_id) of the binding target.
 
@@ -124,4 +126,5 @@ The two top-level documents must be written after tables/, metrics/, and objecti
 - **report_template.md**: must be created when the business provides a report template; the template content is preserved verbatim, never rewritten; other files that touch output formatting uniformly say "per the corresponding section of report_template.md" instead of copying template content into approach or objectives. Relationship to report/: report_template.md is the authoritative input, report/text_report.md is the machine-checkable requirements distilled from it.
 - **chart_style.md**: distills chart style conventions (colors, fonts, layout, annotation rules) for all objectives' charts to follow.
 - **askdata_style.md**: answering-style conventions (tone, count and granularity of insights, chart preferences, terminology and units, summary format) for when inquiry mode consumes this skill; detected at runtime, it is read whole and injected into the inquiry agent's prompt. Write declarative style conventions only — SQL, calculation semantics, table structures, and metric computation logic are forbidden; recommended ≤ 2KB. The usage matches the inquiry-type convention.
+- **Report data boundaries**: schema `properties` declares neither `metrics` nor `__jarvis_metrics__` (authoring checks are distinct from current platform load checks). Embedded templates forbid `metrics.jsonl`; standalone packages without a skill retain it only as a discouraged compatibility fallback. Numbers prefer objective `$read` outputs; named metric consumers require `required_execution: true` in the skill manual and exact original `metric_name` matching. File direct-read retains deliverables' four locks; cell direct-read closes to the required-execution metric, not a file. Skill-linked template validation requires PyYAML; standalone validation/preview remain stdlib-only, jsonschema optional.
 - **report/ directory**: report deliverables (text report requirements and web report template packages), recommended for joint production with the skill package — its presence means the skill covers the full analysis + reporting flow, linked to the objectives' gates (R1/R2/R3/R4); pure template requests reverse-produce a "minimal skill shell" that also lands here. Directory specs and linkage contracts: references/report-structure.md.

@@ -1,0 +1,10 @@
+{
+  "report_month": "202512",
+  "sales_rows": [{"monthly_sales": 100000}],
+  "__jarvis_metrics__": {
+    "当月销量": {
+      "columns": ["当月销量"],
+      "data": [[100000]]
+    }
+  }
+}

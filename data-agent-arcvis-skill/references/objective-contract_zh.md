@@ -97,7 +97,7 @@ deliverables:
 - 如实说明：多余字段平台**不会拒收**，会随原始 YAML 整块透传给大模型（见下方「平台处理承诺」），但工程不解析、没有任何结构化消费——写了没有额外收益，徒增噪音；
 - validate_skill.py 对五字段之外的键输出 WARN 提醒（不判 FAIL）；
 - 指标依赖统一声明在顶层 `metrics_deps`，不要写 `gates[].metrics`（若写了，合法 `METRIC-NNN` 项仍参与指标引用交叉校验，但这只是存量兼容，不是标准写法）；
-- 唯一带结构化消费的例外是报告联动场景的 `ext.report_metrics`（参与 R1 校验，见 references/report-structure_zh.md）；无报告联动需求时不要写 ext。
+- 新报告 R1 以模板取数名精确匹配 `required_execution: true` 指标手册，不再以 `ext.report_metrics` 闭合；新联动不要新增该存量键。既有扩展键仍为平台透传兼容（见 references/report-structure_zh.md）。
 
 ### 平台处理承诺（宽容透传）
 
@@ -142,6 +142,8 @@ deliverables:
 4. 文件格式明确（csv：UTF-8 首行表头；xlsx：多 sheet 时写明 sheet 名），行数 ≤ 1000。
 
 直读的稳定性完全等于源文件格式的稳定性：后续迭代改动任一锁，必须同步模板侧（column_map / schema / fill_guide），联动记号与校验规则见 references/report-structure_zh.md 的 R4 与 references/web-report-template_zh.md 第五节。
+
+**cell 直读不是 deliverables 文件**：`cell:DATA-<metric_name>` 在 fill_guide 用同行 `来源：objective_N/G<id>（直读：cell:DATA-<metric_name>）` 声明。schema 字段带 `x-direct-read-allowed` 与 resolve 后列名/形状契约；原始名称按 R1 精确闭合到 `required_execution: true` 手册。JS 读取 `D.__jarvis_metrics__` 时消费同一份必执行 DATA 结果。不虚构 deliverables 文件名、不把文件四锁套在 cell 上。objective 文件直读示例无需迁移为必执行指标。
 
 ### 块标量写法（强烈建议）
 

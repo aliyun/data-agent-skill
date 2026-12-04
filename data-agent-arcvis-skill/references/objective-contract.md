@@ -99,7 +99,7 @@ The standard form uses only the five core fields: id / type / title / check / se
 - To be clear: extra keys are **not rejected** by the platform — the raw YAML block is passed through whole to the LLM (see "platform processing commitment") — but engineering does not parse them and there is no structured consumption: they add noise without benefit;
 - validate_skill.py emits a WARN for keys beyond the five (not a FAIL);
 - Metric dependencies are declared once at top level in `metrics_deps`, not in `gates[].metrics` (if written anyway, valid `METRIC-NNN` items still join the metric cross-check — but that is legacy compatibility, not the standard form);
-- The single structured-consumption exception is `ext.report_metrics` for report linkage (feeds the R1 check, see references/report-structure.md); do not write ext without a report-linkage need.
+- New report R1 linkage uses template retrieval names exactly matching `required_execution: true` metric manuals, not `ext.report_metrics`; do not add that legacy key for new linkage. Existing extras remain platform pass-through compatibility (see references/report-structure.md).
 
 ### Platform Processing Commitment (lenient pass-through)
 
@@ -144,6 +144,8 @@ Reference by ID only; redefining metric semantics in usage is forbidden — the 
 4. Explicit file format (csv: UTF-8 with a header row; xlsx: sheet names when multi-sheet), row count ≤ 1000.
 
 The stability of direct-read equals exactly the stability of the source file format: any later iteration that changes any lock must be synchronized on the template side (column_map / schema / fill_guide); linkage marks and validation rules are in R4 of references/report-structure.md and section 5 of references/web-report-template.md.
+
+**Cell direct-read is not a deliverables file**: for `cell:DATA-<metric_name>`, use `Source: objective_N/G<id> (Direct read: cell:DATA-<metric_name>)` in fill_guide on one line. The schema field carries `x-direct-read-allowed` and its resolved column/shape contract; the exact original name closes under R1 to a `required_execution: true` manual. JS reads of `D.__jarvis_metrics__` consume the same required-execution DATA result. Do not invent a deliverables filename or apply file four locks to a cell. Objective file direct-read examples need no required-execution migration.
 
 ### Block Scalar Style (strongly recommended)
 

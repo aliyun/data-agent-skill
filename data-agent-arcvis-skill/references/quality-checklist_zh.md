@@ -2,7 +2,7 @@
 
 技能包全部文件完稿后，必须做一轮整体一致性审计再交付。审计的定位是交叉校验——逐条核对文件之间的引用闭合与格式合规，而不是重写内容。
 
-审计分两步：先运行校验脚本做机器校验，再按本清单人工复核语义层项目。
+审计分两步：先运行校验脚本，再人工复核语义层及尚未实现的新规范检查。模板带技能校验需 PyYAML 读取指标手册；独立校验/预览仍 stdlib-only，jsonschema 可选。新编写校验不等同于现平台加载校验，新规范 FAIL 不等于现平台拒载。
 
 ## 第一步：运行校验脚本
 
@@ -45,8 +45,8 @@ preview.html 是本地预览产物，确认后删除，不随技能包交付。
    - 正文段落齐全、顺序固定（目标标题、分析思路、数值清单、用到的表、产出物、图表方法论），且**不含**「## 门禁」「## 依赖指标」节；
    - 数值清单表头三列固定；产出物写明固定文件名与列名，并与 frontmatter 的 deliverables 一致。
 7. **口径一致性抽查**：抽取若干核心指标，核对 definition、sql_template、approach 总纲摘录、objective 数值清单四处口径互相一致；率类指标的非可加提示、NULLIF 防除零、LIKE 参数注意事项均在位。
-8. **报告素材覆盖闭合**（有 report/ 目录时）：按 references/report-structure_zh.md 的 R1/R2/R3/R4 逐项人工复核——metrics.jsonl 每个 name 都能在某 objective 的指标引用或 gates[].ext.report_metrics 中找到归属；schema.json 每个非保留字段在 fill_guide.md 有来源标注；text_report.md 素材清单逐项标注来源且指向的门禁真实存在、门禁 check 确实覆盖该素材的规格；直读记号（直读：{文件名}）指向的文件在所标 objective 的 deliverables 中，且该 deliverable 四锁格式契约（文件名 / 列名 / 形状 / 格式）在 check 与 columns 声明中锁全。
-9. **网页模板语义一致性审查**（有 web_report/ 时）：按 references/web-report-template_zh.md 第九节八项清单逐项核对——SQL 口径统一、同一数字物理同源、粒度与文案一致、schema 孤儿字段审计、sample_data 勾稽、渲染函数防御一致性、直读契约三方对照（fill_guide 源文件 ↔ schema orient/column_map ↔ deliverables 声明）、沉淀模板专属断言脚本。
+8. **报告素材覆盖闭合**（有 report/ 时）：逐项复核 R1/R2/R3/R4——JS / jarvis-metric / cell 取数名精确匹配技能手册中会话内唯一、`required_execution: true` 的 `metric_name`；保留中文、空格、×、全角括号，不新增键、不要求英文改名。必执行未消费 WARN 逐条确认。schema properties 不声明 `metrics` 或 `__jarvis_metrics__`；内置无 metrics.jsonl。schema 字段与文字素材均有真实 objective/gate 来源，check 覆盖素材。文件直读闭合到 deliverables 且四锁齐全；同行 `直读：cell:DATA-<metric_name>`（英文 `Direct read: cell:DATA-<metric_name>`）闭合到必执行指标而非文件，schema 标记与 DATA 列名/形状齐备。仅 objective 文件直读的示例无需迁移为必执行指标。
+9. **网页模板语义一致性审查**（有 web_report/ 时）：按 references/web-report-template_zh.md 第九节八项清单逐项核对——SQL 口径统一、同一数字物理同源、粒度与文案一致、schema 孤儿字段审计、sample_data 勾稽、渲染函数防御一致性、文件/cell 契约对照（文件 ↔ schema ↔ deliverables；cell ↔ schema ↔ 必执行 DATA 结果）、模板专属断言。cell 与 JS 可共享同份 DATA，禁止独立 SQL/LLM 重算；fillVars 支持原始非 ASCII 名称，不能仅 `\w`。参数复核须确认先 LLM 批量补参，失败才可能留字面量，非指定输入格式不保证 0 行。
 
 ## 审计结果落盘
 

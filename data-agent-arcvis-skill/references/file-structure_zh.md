@@ -38,7 +38,7 @@
 ## 技能名（name）
 
 - 必须为 slug 格式：只含字母、数字、连字符、下划线，即必须完整匹配正则 `^[a-zA-Z0-9_-]+$`；
-- 中文主题必须翻译或音译为英文（如「音乐零售销售分析」→ `music-retail-sales-analysis`）；
+- 技能目录的中文主题必须翻译或音译为英文（如「音乐零售销售分析」→ `music-retail-sales-analysis`）；该 slug 规则不适用于指标 `metric_name`，后者保留原始业务名（允许中文、空格、×、全角括号）；
 - 禁止过于通用的名称（如 `analysis`、`skill`），必须体现具体业务场景；
 - 技能名同时是技能包目录名，name 字段值必须与目录名逐字一致。
 
@@ -68,6 +68,8 @@ virtual_tables 每项指向一个 tables/ 目录下的虚拟表定义文件。�
   - `source_sql` 直接写完整 SELECT，过滤条件写进 SQL 的 WHERE；
   - 禁止再填 `row_filter`；
   - `columns` 此时是纯字段说明元数据，必须与 SELECT 输出列一一对应。
+
+**指定隐藏表（replace_tables）**：两种形态均支持。`replace_source: true` 时可声明 `replace_tables: [orders]`，只隐藏列出的物理表，保留 SQL 引用的其余表；未指定时隐藏全部底表，`[]` 不隐藏任何表。`replace_source: false` 时禁止配置此字段，列表不能含空白表名或虚拟表自身。匹配不区分大小写，仅隐藏集合不再解析底表，schema 拉取、权限和 SQL 展开仍使用真实底表；`visibility: virtual_only` 仍优先隐藏全部物理表。
 
 **数据源绑定（bind_datasource）**：单数据源会话可缺省，自动绑定会话内唯一数据源；多数据源会话必须在定义文件中填写 `bind_datasource` 的 db_name（或 instance_id）指定绑定目标。
 
@@ -124,4 +126,5 @@ report/ 目录不计入上述四项预算（template.html 体量大且不注入 
 - **report_template.md**：业务方给定报告模板时必须创建，模板内容逐字保留、禁止改写；其他文件涉及输出格式时统一写「以 report_template.md 对应章节为准」，禁止把模板内容抄进 approach 或 objectives。与 report/ 的关系：report_template.md 是权威输入，report/text_report.md 是从它提炼出的机器可校验要求。
 - **chart_style.md**：沉淀图表风格约定（配色、字体、布局、标注规则等），供各目标绘图统一遵循。
 - **askdata_style.md**：问数模式消费本技能时的回答风格约定（语气、洞察条数与粒度、图表偏好、术语与单位、摘要格式）；运行时检测到即整读注入问数 Agent 的 prompt。只写声明式风格约定，禁止写 SQL、口径、表结构与指标计算逻辑，建议 ≤ 2KB；用法与 inquiry 型一致。
+- **报告数据边界**：schema `properties` 不得声明 `metrics` 或 `__jarvis_metrics__`（新编写校验不等同于现平台加载校验）。内置模板禁止 `metrics.jsonl`；无技能独立包仅保留不推荐的兼容兜底。数字优先 `$read` objective 产物；按指标名取数须在技能手册声明 `required_execution: true`，并精确匹配原始 `metric_name`。文件直读保留 deliverables 四锁；cell 直读闭合到必执行指标而非文件。模板带技能校验需 PyYAML；独立校验/预览仍 stdlib-only，jsonschema 可选。
 - **report/ 目录**：报告需求物（文字报告要求与网页报告模板包），推荐与技能包合并产出——存在即表示技能覆盖分析+报告完整流程，与各 objective 门禁联动（R1/R2/R3/R4）；纯模板需求反向产出「极简技能壳」时同样落在此目录。目录规范与联动契约见 references/report-structure_zh.md。

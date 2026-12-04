@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Monthly Sales · Metric Direct-Read Example</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 48px 24px; background: #f5f3ec; color: #202d28; font-family: "Helvetica Neue", sans-serif; }
+  main { max-width: 960px; margin: auto; }
+  header { padding-bottom: 24px; border-bottom: 3px solid #276247; }
+  .eyebrow { margin: 0 0 12px; color: #276247; font-size: 12px; letter-spacing: 2px; }
+  h1 { margin: 0; font-family: Georgia, serif; font-size: clamp(28px, 5vw, 44px); font-weight: 500; }
+  .meta { display: flex; flex-wrap: wrap; gap: 24px; margin-top: 16px; color: #5e6a63; font-size: 13px; }
+  .results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin: 32px 0; }
+  article { background: #fffef9; border: 1px solid #d9ded3; padding: 28px; }
+  h2 { margin: 0; font-size: 15px; font-weight: 500; }
+  .value { margin: 20px 0 8px; color: #276247; font-family: Georgia, serif; font-size: clamp(28px, 5vw, 46px); overflow-wrap: anywhere; }
+  .unit, .note { color: #5e6a63; font-size: 13px; line-height: 1.8; }
+  code { font-family: "SFMono-Regular", Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+  .contract { padding: 24px 0; border-top: 1px solid #c9d1c5; line-height: 1.9; }
+  .contract p { margin: 8px 0; }
+  footer { margin-top: 24px; color: #5e6a63; font-size: 12px; }
+  @media (max-width: 600px) { body { padding: 28px 16px; } .results { grid-template-columns: 1fr; gap: 16px; } article { padding: 24px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">METRIC DIRECT READ / 01</p>
+    <h1>Monthly Sales Volume</h1>
+    <div class="meta"><span>Reporting month: <span id="report-month">—</span></span><span>Generated: {{current_time}}</span></div>
+  </header>
+  <section class="results" aria-label="Two reads of the same DATA result">
+    <article>
+      <h2>Cell direct-read result</h2>
+      <p class="value" id="cell-value">Data unavailable</p>
+      <span class="unit">copies · all channels and tracks</span>
+      <p class="note"><code>cell:DATA-Monthly Sales Volume</code><br>Read sales_rows after programmatic resolution.</p>
+    </article>
+    <article>
+      <h2>JS read of the same DATA</h2>
+      <p class="value" id="metric-value">Data unavailable</p>
+      <span class="unit">copies · the same required result</span>
+      <p class="note"><code>__jarvis_metrics__["Monthly Sales Volume"]</code><br>Preserve the business name; no second SQL query.</p>
+    </article>
+  </section>
+  <section class="contract" aria-label="Data contract">
+    <p><code>required_execution: true</code> is declared in METRIC-001. Both displays consume the same DATA; the LLM does not fill two numbers.</p>
+    <p>The schema declares only the reporting month and resolved rows. <code>__jarvis_metrics__</code> is injected by engineering, not declared in the schema.</p>
+    <p>Source: objective_1 / G5. Missing data does not switch sources; zero displays as 0.</p>
+  </section>
+  <footer>Local preview uses mock data without SQL or cell resolution; monthly-sales-overview keeps the file direct-read example.</footer>
+</main>
+<script>
+window.__RT_DATA__ = __REPORT_DATA__;
+</script>
+<script>
+(function () {
+  "use strict";
+  var D = window.__RT_DATA__ || {};
+  var M = D.__jarvis_metrics__ || {};
+  var metric = M["Monthly Sales Volume"];
+
+  function formatValue(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString("en-US") : "Data unavailable";
+  }
+
+  window.addEventListener("load", function () {
+    document.getElementById("report-month").textContent = D.report_month || "—";
+    var rows = Array.isArray(D.sales_rows) ? D.sales_rows : [];
+    var cellValue = rows.length === 1 && rows[0] ? rows[0].monthly_sales : null;
+    var metricRows = metric && Array.isArray(metric.data) ? metric.data : [];
+    var metricColumns = metric && Array.isArray(metric.columns) ? metric.columns : [];
+    var metricValue = metricColumns.length === 1 && metricColumns[0] === "monthly_sales" && metricRows.length === 1 && Array.isArray(metricRows[0]) && metricRows[0].length === 1 ? metricRows[0][0] : null;
+    document.getElementById("cell-value").textContent = formatValue(cellValue);
+    document.getElementById("metric-value").textContent = formatValue(metricValue);
+  });
+})();
+</script>
+</body>
+</html>

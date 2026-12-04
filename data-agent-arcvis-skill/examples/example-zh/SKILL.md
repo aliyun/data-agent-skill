@@ -44,3 +44,6 @@ provenance: official
 | tables/track_sales_month.yaml、track_target_month.yaml | 表手册 |
 | report/text_report.md | 文字报告要求（三章结构 + 素材清单） |
 | report/web_report/monthly-sales-overview/ | 网页报告模板包（直读两张落盘明细） |
+| report/web_report/monthly-sales-metric/ | 必执行指标正例：cell:DATA-当月销量 直读，同份 DATA 经 __jarvis_metrics__ 读取 |
+
+当月销量手册声明 `required_execution: true`，按报告月取全渠道、全部曲目结果。新主题保留原始中文 `metric_name`；schema 只描述月份与直读后的数值行，工程注入的 `__jarvis_metrics__` 仅出现在 sample_data 与模板 JS，不声明为 schema 字段。

@@ -46,3 +46,6 @@ A monthly business review answers three progressive questions: how did we sell t
 | tables/track_sales_month.yaml, track_target_month.yaml | Table manuals |
 | report/text_report.md | Text report requirements (three chapters + material list) |
 | report/web_report/monthly-sales-overview/ | Web report template package (direct-reads the two on-disk details) |
+| report/web_report/monthly-sales-metric/ | Required metric example: cell:DATA-Monthly Sales Volume and __jarvis_metrics__ consume the same DATA result |
+
+Monthly Sales Volume declares `required_execution: true` and retrieves all channels and tracks for the reporting month. The new theme preserves the original `metric_name`; its schema describes only the month and resolved value rows. The engineering-injected `__jarvis_metrics__` appears only in sample_data and template JS, never as a schema field.

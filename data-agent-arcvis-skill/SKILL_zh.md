@@ -4,7 +4,7 @@ description: >-
   指导创建长程任务（quest）类技能包的元技能：定义 SKILL.md、approach.md、
   objectives/、metrics/、tables/ 每个文件的格式规范与质量门禁；推荐技能包与
   网页报告模板合并产出（含纯模板需求反向产出的极简技能壳），模板数据优先
-  $read 直读分析中间产物，metrics 直出仅作例外通道。当用户要把一类长程分析
+  $read 直读分析产物，或消费技能必执行指标；内置模板禁止 metrics.jsonl。当用户要把一类长程分析
   任务沉淀成可复用技能包，或提到「制作报告模板」「HTML 转模板」「standalone
   模板」「自定义网页」「上传主题」「固化报告样式」「更新/改版报告模板」时使用。
 archetype: quest
@@ -24,7 +24,9 @@ quest（长程任务）类技能包沉淀的是一类多步骤数据分析任务
 
 **推荐合并产出（双向）**：技能包有报告要求时，一并产出 report/ 报告需求物（模板与门禁一体设计，数据同源）；用户只要报告模板时，反向以「极简技能壳」形态产出（数据供给目标 + 模板包，几乎无分析约束），见 references/report-structure_zh.md「反向产出」节。
 
-**完整示例包**：examples/example-zh/ 是一个端到端的最小范例（虚构音乐零售域）——两张表手册、三个指标手册（覆盖直接量 / 跨表比值 / 衍生三类）、两个 objective（门禁四锁 + 正文六段）、文字报告要求与网页模板包（两张明细经 $read 直读、无 metrics.jsonl 例外通道），已通过全部校验脚本；examples/example-en/ 为同一范例的英文对照版（含英文表手册 / 指标 / objective / 报告模板，供英文场景参照）。分册规范看不出格式长什么样时，直接整包对照模仿。
+**完整示例包**：examples/example-zh/ 是一个端到端的最小范例（虚构音乐零售域）——两张表手册、三个指标手册（覆盖直接量 / 跨表比值 / 衍生三类）、两个 objective（门禁四锁 + 正文六段）、文字报告要求与网页模板包（两张明细经 $read 直读、无 metrics.jsonl；现有 objective 文件直读无需迁移为必执行指标），已通过全部校验脚本；examples/example-en/ 为同一范例的英文对照版（含英文表手册 / 指标 / objective / 报告模板，供英文场景参照）。分册规范看不出格式长什么样时，直接整包对照模仿。
+
+两语示例的 `examples/example-{zh,en}/report/web_report/monthly-sales-metric/` 是新增的必执行指标 cell 直读正例；`monthly-sales-overview/` 原文件直读例保持不变。
 
 # 适用场景
 
@@ -47,17 +49,17 @@ quest（长程任务）类技能包沉淀的是一类多步骤数据分析任务
 1. **弄清库表结构**：判定 archetype（quest / inquiry）、确定技能名、编写 SKILL.md frontmatter 与虚拟表方案，随后编写表手册 tables/*.yaml——先有字段真理与度量定义，指标才有引用对象。规范见 references/file-structure_zh.md 与 references/metrics-and-tables_zh.md。包括从已有的资料（如会话历史，文档中搜索），或者直接由用户提供
 2. **弄清分析需求**：编写指标手册 metrics/METRIC-NNN.yaml（分子分母引用表手册度量，是后续口径源），再编写 objectives/ 目标文件初稿——文件头部 YAML frontmatter 声明门禁（gates）与依赖指标（metrics_deps）契约的初版。规范见 references/metrics-and-tables_zh.md 与 references/objective-contract_zh.md。
 3. **确认展示形式与合并产出策略**：与用户确认最终交付要文字报告、网页报告、两者都要还是其他形式。**推荐合并产出**：技能包有报告要求时一并产出 report/ 报告需求物（模板与门禁一体设计）；用户只要报告模板时反向以「极简技能壳」形态产出（做法见 references/report-structure_zh.md「反向产出」节）。据此决定第 4 步只读对应分册章节（渐进披露：文字报告读 references/report-structure_zh.md，网页报告加读 references/web-report-template_zh.md）。不需要报告交付时跳过第 4 步。
-4. **生成报告需求物**：按确认的展示形式编写 report/ 目录——text_report.md（文字报告要求，素材清单逐项标注来源）与/或 web_report/<theme_id>/ 模板包。模板数据源按决策树判定：**数字 / 大表优先 $read 直读 objective 落盘产物**（物理同源），灵活内容走 LLM 填充，能 JS 现算的不进 schema，metrics.jsonl SQL 直出仅作点名实时查库 / 全量明细的例外通道；网页模板包完稿后运行 validate_template.py 校验并用 preview_template.py 生成预览确认渲染。规范见 references/report-structure_zh.md 与 references/web-report-template_zh.md。
-5. **反推补充门禁并收尾**：按联动契约 R1-R4 反推核对各 objective 的 gates（含 ext.report_metrics）、deliverables 与直读源文件格式契约（被直读消费的落盘文件满足四锁：文件名 / 列名 / 形状 / 格式），直到报告每项素材都溯源闭合；然后编写总纲两件套（SKILL.md 前置依赖与 approach.md 指标计算总纲，要求 metrics/、tables/ 已定稿）；最后做一致性审计，先运行校验脚本再人工抽查，产出 AUDIT.md。规范见 references/report-structure_zh.md、references/file-structure_zh.md 与 references/quality-checklist_zh.md。
+4. **生成报告需求物**：按确认的展示形式编写 report/ 目录——text_report.md（文字报告要求，素材清单逐项标注来源）与/或 web_report/<theme_id>/ 模板包。模板数据源按决策树判定：**数字 / 大表优先 $read 直读 objective 产物**；按指标名取数时，`metrics/METRIC-NNN.yaml` 必须声明 `required_execution: true`，原始 `metric_name` 即会话内唯一取数键。优先用 schema 标记与 fill_guide 声明的 `$read cell:DATA-<metric_name>`；效率优先时可用 `M["原始指标名"]` 读取 `D.__jarvis_metrics__ || {}`。灵活内容走 LLM 填充，能 JS 现算的不进 schema；schema `properties` 不得声明 `metrics` 或 `__jarvis_metrics__`。内置模板禁止 metrics.jsonl；无技能独立包仅保留不推荐的兼容兜底；网页模板包完稿后运行 validate_template.py 校验并用 preview_template.py 生成预览确认渲染。规范见 references/report-structure_zh.md 与 references/web-report-template_zh.md。
+5. **反推补充门禁并收尾**：按联动契约 R1-R4 反推核对各 objective 的 gates、必执行指标消费关系（R1）、deliverables 与直读源文件格式契约（被直读消费的落盘文件满足四锁：文件名 / 列名 / 形状 / 格式），直到报告每项素材都溯源闭合；然后编写总纲两件套（SKILL.md 前置依赖与 approach.md 指标计算总纲，要求 metrics/、tables/ 已定稿）；最后做一致性审计，先运行校验脚本再人工抽查，产出 AUDIT.md。规范见 references/report-structure_zh.md、references/file-structure_zh.md 与 references/quality-checklist_zh.md。
 
 ## 核心原则（全流程适用）
 
 - **权威分级**：authority 分「真理」（业务方确认或实际验证）与「参考」（推断未确认），冲突时以真理为准；
 - **证据约束**：每个口径必须有事实依据（业务方公式、验证过的 SQL、实际执行确认），禁止仅凭表结构推断编造；
 - **逐字保留**：业务方校准过的 SQL、报告模板必须逐字符保留，禁止改写、优化或简化；核心原则逐条要有出处，禁止扩大业务方规范的适用范围；
-- **口径唯一**：指标手册是全技能包唯一口径权威源，其他文件只用 `[METRIC-NNN]` 引用，禁止重复定义口径；相近口径必须拆成不同指标（如「当月实销」与「近三月均销」），禁止混用；
+- **口径唯一**：指标手册是全技能包唯一口径权威源，口径引用用 `[METRIC-NNN]`，报告运行期取数用精确的原始 `metric_name`，禁止重复定义口径；相近口径必须拆成不同指标（如「当月实销」与「近三月均销」），禁止混用；
 - **报告素材溯源**：报告需要的每个图/表/指标/素材必须能溯源到某个 objective 的门禁产出（联动契约 R1-R4 闭合），禁止报告凭空要求分析阶段没有保障的素材；
-- **数据同源**：合并产出时报告模板中的数字/表格优先经 $read 直读 objective 落盘产物（物理同源），metrics.jsonl SQL 直出仅作点名实时查库/全量明细的例外通道；被直读消费的落盘文件必须满足四锁格式契约（文件名/列名/形状/格式，见 references/web-report-template_zh.md 第五节），改源文件格式必须同步模板侧契约；
+- **数据同源**：优先 $read objective 产物；cell 直读与 JS 指标消费须使用同一份必执行 DATA 结果，不是第二条 SQL 通道。原始 `metric_name` 允许中文、空格、×、全角括号，不新增取数键字段、不要求英文改名。文件直读保留四锁契约（见 references/web-report-template_zh.md 第五节）；cell 源闭合到必执行指标而非 deliverables 文件。新编写校验不等同于现平台加载校验，不得把新规范 FAIL 误称为现平台拒载；
 - **精确措辞**：门禁措辞必须精确到可机器校验，禁止「已输出」「已生成」「合理」「适当」等模糊措辞；时间窗口表述必须自洽，拿不准就直接写范围（如「去年 1-12 月 + 今年 1 月至基准月」），禁止写与实际范围矛盾的「近 N 个月」计数；
 - **零编造**：枚举取值只写业务方定义或数据中实际观察到的值，禁止杜撰；
 - **语言一致**：技能包以单一语言编写，跟随用户工作语言（中文参照 examples/example-zh/，英文参照 examples/example-en/；name、文件名、固定 YAML 键名等标识符仍按规范形态书写）。
@@ -80,7 +82,7 @@ quest（长程任务）类技能包沉淀的是一类多步骤数据分析任务
 
 # 校验脚本
 
-技能包完稿后必须运行随附校验脚本做机器校验：
+技能包完稿后必须运行随附校验脚本做机器校验。模板带技能时需 PyYAML 读取 `metrics/*.yaml`；独立模板校验与预览仍为 stdlib-only，jsonschema 可选增强。须核对校验器对本规范的覆盖；尚未实现的新检查需明确人工补验，不得称现平台会拒载：
 
 ```bash
 python scripts/validate_skill.py <技能包目录路径>
@@ -109,6 +111,8 @@ python scripts/preview_template.py <模板包目录>
 | scripts/validate_skill.py | 技能包格式校验脚本 |
 | scripts/validate_template.py | 网页报告模板包校验脚本 |
 | scripts/preview_template.py | 网页报告模板包预览生成脚本 |
+| scripts/test_validators.py | 校验器回归测试；安装 PyYAML 与 jsonschema 后运行 `python -m unittest discover -s scripts -p 'test_*.py'` |
 | examples/example-zh/、examples/example-en/ | 完整示例技能包（中文版 + 英文对照版，见「概述」的完整示例包说明） |
+| examples/example-{zh,en}/report/web_report/monthly-sales-metric/ | 新增的必执行指标 cell 直读正例；monthly-sales-overview/ 原文件直读例保持不变 |
 
 本技能包自身不含 objectives/、metrics/、tables/ 目录：作为元技能它没有自己的分析目标、指标与表，相应的模板骨架已内嵌在 references/ 各分册中；examples/ 下的示例包含这些目录，属示例包内容而非本元技能自身结构。

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>当月销量 · 指标直读示例</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 48px 24px; background: #f5f3ec; color: #202d28; font-family: "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 960px; margin: auto; }
+  header { padding-bottom: 24px; border-bottom: 3px solid #276247; }
+  .eyebrow { margin: 0 0 12px; color: #276247; font-size: 12px; letter-spacing: 2px; }
+  h1 { margin: 0; font-family: "Songti SC", Georgia, serif; font-size: clamp(28px, 5vw, 44px); font-weight: 500; }
+  .meta { display: flex; flex-wrap: wrap; gap: 24px; margin-top: 16px; color: #5e6a63; font-size: 13px; }
+  .results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin: 32px 0; }
+  article { background: #fffef9; border: 1px solid #d9ded3; padding: 28px; }
+  h2 { margin: 0; font-size: 15px; font-weight: 500; }
+  .value { margin: 20px 0 8px; color: #276247; font-family: Georgia, serif; font-size: clamp(28px, 5vw, 46px); overflow-wrap: anywhere; }
+  .unit, .note { color: #5e6a63; font-size: 13px; line-height: 1.8; }
+  code { font-family: "SFMono-Regular", Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+  .contract { padding: 24px 0; border-top: 1px solid #c9d1c5; line-height: 1.9; }
+  .contract p { margin: 8px 0; }
+  footer { margin-top: 24px; color: #5e6a63; font-size: 12px; }
+  @media (max-width: 600px) { body { padding: 28px 16px; } .results { grid-template-columns: 1fr; gap: 16px; } article { padding: 24px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">指标直读示例 / 01</p>
+    <h1>当月销量</h1>
+    <div class="meta"><span>报告月份：<span id="report-month">—</span></span><span>生成时间：{{current_time}}</span></div>
+  </header>
+  <section class="results" aria-label="同份 DATA 的两种读取方式">
+    <article>
+      <h2>Cell 直读结果</h2>
+      <p class="value" id="cell-value">数据暂不可用</p>
+      <span class="unit">份 · 全渠道、全部曲目</span>
+      <p class="note"><code>cell:DATA-当月销量</code><br>程序 resolve 后读取 sales_rows。</p>
+    </article>
+    <article>
+      <h2>同份 DATA 的 JS 读取</h2>
+      <p class="value" id="metric-value">数据暂不可用</p>
+      <span class="unit">份 · 同一份必执行结果</span>
+      <p class="note"><code>__jarvis_metrics__["当月销量"]</code><br>保留原始中文指标名，不重查 SQL。</p>
+    </article>
+  </section>
+  <section class="contract" aria-label="取数契约">
+    <p><code>required_execution: true</code> 声明在 METRIC-001 手册中；两处展示消费同份 DATA，不让 LLM 填两份数字。</p>
+    <p>schema 只声明报告月份和直读结果。<code>__jarvis_metrics__</code> 由工程注入，不写入 schema。</p>
+    <p>来源：objective_1 / G5。缺失数据不改用另一来源，0 正常显示为 0。</p>
+  </section>
+  <footer>本地预览为 mock 数据，不执行 SQL 或 cell resolve；原文件直读示例保留在 monthly-sales-overview。</footer>
+</main>
+<script>
+window.__RT_DATA__ = __REPORT_DATA__;
+</script>
+<script>
+(function () {
+  "use strict";
+  var D = window.__RT_DATA__ || {};
+  var M = D.__jarvis_metrics__ || {};
+  var metric = M["当月销量"];
+
+  function formatValue(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString("zh-CN") : "数据暂不可用";
+  }
+
+  window.addEventListener("load", function () {
+    document.getElementById("report-month").textContent = D.report_month || "—";
+    var rows = Array.isArray(D.sales_rows) ? D.sales_rows : [];
+    var cellValue = rows.length === 1 && rows[0] ? rows[0].monthly_sales : null;
+    var metricRows = metric && Array.isArray(metric.data) ? metric.data : [];
+    var metricColumns = metric && Array.isArray(metric.columns) ? metric.columns : [];
+    var metricValue = metricColumns.length === 1 && metricColumns[0] === "当月销量" && metricRows.length === 1 && Array.isArray(metricRows[0]) && metricRows[0].length === 1 ? metricRows[0][0] : null;
+    document.getElementById("cell-value").textContent = formatValue(cellValue);
+    document.getElementById("metric-value").textContent = formatValue(metricValue);
+  });
+})();
+</script>
+</body>
+</html>

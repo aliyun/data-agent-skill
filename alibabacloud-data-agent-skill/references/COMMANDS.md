@@ -237,7 +237,8 @@ Send a single message, printing the response. Without `--session-id` a new sessi
 | `-s` / `--session-id` | Reuse an existing session instead of creating one |
 | `-a` / `--agent-id` | Agent ID (with `--session-id`; auto-resolved when omitted) |
 | `--workspace-id` | Workspace ID for newly created sessions (or workspace-bound reuse) |
-| `--session-mode` | `auto` / `lite` / `pro` / `ultra` for the created session (default: backend intelligent decision) |
+| `--session-mode` | Quality `Mode`: `auto` / `lite` / `pro` / `ultra` (default: backend intelligent decision); existing sessions keep the per-message override behavior |
+| `--work-mode` | Interaction `WorkMode`: `analysis` / `chat`, independent of quality `Mode`; omitted by default; new sessions only, rejected with `--session-id` before any request |
 | `--custom-agent-id` | Custom Agent ID bound to the session created by this message |
 | `--custom-agent-stage` | `prod` (default) / `debug` |
 | `--message-type` | `primary` (default) / `report` / `diag` |
@@ -256,15 +257,16 @@ Send a single message, printing the response. Without `--session-id` a new sessi
 # Connectivity check (creates a session; its ID is printed)
 python3 scripts/data_agent_cli.py send -m "ping"
 
-# Custom agent session, waiting until the analysis completes
-python3 scripts/data_agent_cli.py send --workspace-id <WS_ID> --custom-agent-id <AGENT_ID> --session-mode pro -m "Generate a report" --poll
+# Independent analysis session with a custom agent (no history/snapshot cloning)
+python3 scripts/data_agent_cli.py send --workspace-id <WS_ID> --custom-agent-id <AGENT_ID> --custom-agent-stage prod \
+    --work-mode analysis --session-mode pro -m "Generate a report" --poll
 
 # Database data source with permissions
 python3 scripts/data_agent_cli.py send --dms-instance-id <DMS_INSTANCE_ID> --dms-db-id <DMS_DB_ID> --db-name <DB> --tables "t1,t2" \
     --permission-file permission.json --permission-default-action deny -m "Analyze orders"
 ```
 
-> **Note**: `send` does not support session titles. If a title is genuinely required, use `legacy-send`; otherwise the session gets a server-side default title.
+> **Note**: `send` does not support session titles. If a title is genuinely required, use `legacy-send`; otherwise the session gets a server-side default title. `--work-mode` is carried in `SessionConfig.WorkMode`, including the API_KEY + custom-agent pre-create call and `legacy-send` creation. Follow-up sends inherit the existing interaction mode; do not pass `--work-mode` with `--session-id`.
 
 ---
 
