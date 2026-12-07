@@ -76,6 +76,7 @@ MCP_TRANSPORT=streamable-http MCP_PORT=61026 \
 - 普通日志新文件为 0600，拒绝符号链接和 POSIX 宽权限已有文件；性能日志不具备同等已有文件检查，路径、所有者和权限需另行检查。
 - 普通文件日志启动失败会退出，运行中写失败回退 stderr；性能采样写失败丢弃该次样本，下周期重试。保留进程 stderr。
 - `full` 可能包含业务问题，仅用于授权诊断。性能 JSON 记录 runtime/process/host/MCP/租户指标，不记录业务参数或凭证。
+- 租户初始化失败会记录请求 ID、接入方／主体、目标角色、region、STS endpoint、会话目录与运行 UID；凭证失败额外包含 `credential_stage`、错误类别及可安全提取的 STS Code/RequestId，不输出原始 SDK 错误或凭证。`base_credential` 表示基础凭证失败，`sts_provider_init` 表示角色 provider 构造失败，`sts_assume_role` 表示取角色凭证失败；`reason=storage_ownership` 表示目录校验失败。新增租户上下文日志遵守 `log.requests=off`，客户端错误文案保持不变。
 - 代理读超时应大于等待上限，SSE 关闭缓冲。`timeout` 不等于分析失败；断连、DELETE 或停止本地监控不保证云端任务取消，未知发送结果不得自动重放。
 
 <a id="verify"></a>

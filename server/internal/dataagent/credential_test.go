@@ -1,15 +1,22 @@
 package dataagent
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,7 +127,7 @@ func TestRetainedCredentialProviderRotatesAndFailsClosed(t *testing.T) {
 	}
 	fake.err = errors.New("https://sts/?AccessKeyId=secret-ak&Signature=secret-signature raw-profile-secret")
 	failed, err := CredentialFromProvider(provider)
-	if failed != nil || err != errCredentialUnavailable {
+	if failed != nil || !errors.Is(err, errCredentialUnavailable) {
 		t.Fatalf("failure did not fail closed: %v", err)
 	}
 	if fake.calls != 3 {
@@ -142,7 +149,7 @@ func TestCredentialProviderRejectsInvalidResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &changingCredentialProvider{model: tc.model}
 			c, err := CredentialFromProvider(provider)
-			if c != nil || err != errCredentialUnavailable {
+			if c != nil || !errors.Is(err, errCredentialUnavailable) {
 				t.Fatalf("got %v", err)
 			}
 		})
@@ -197,7 +204,7 @@ func TestSDKDefaultChainURIRefreshFailsClosed(t *testing.T) {
 	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "fallback-ak")
 	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "fallback-sk")
 	for i := 0; i < 2; i++ {
-		if c, err := CredentialFromProvider(provider); c != nil || err != errCredentialUnavailable {
+		if c, err := CredentialFromProvider(provider); c != nil || !errors.Is(err, errCredentialUnavailable) {
 			t.Fatalf("selected SDK provider silently fell back: credential=%v error=%v", c != nil, err)
 		}
 	}
@@ -227,8 +234,96 @@ func TestSDKDefaultChainHTTPTimeout(t *testing.T) {
 	start := time.Now()
 	c, err := CredentialFromProvider(provider)
 	elapsed := time.Since(start)
-	if c != nil || err != errCredentialUnavailable || elapsed < 14*time.Second || elapsed > 23*time.Second {
+	if c != nil || !errors.Is(err, errCredentialUnavailable) || elapsed < 14*time.Second || elapsed > 23*time.Second {
 		t.Fatalf("SDK HTTP budget: elapsed=%s credential=%v error=%v", elapsed, c != nil, err)
+	}
+}
+
+func TestCredentialDiagnosticsPreserveOnlySafeDetails(t *testing.T) {
+	known := &Credential{AccessKeyID: "synthetic-source-ak", AccessKeySecret: "synthetic-source-sk", SecurityToken: "synthetic-source-sts"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"timeout", &url.Error{Op: "Post", URL: "https://sts/?Signature=synthetic-signature", Err: context.DeadlineExceeded}, "credential_error=timeout"},
+		{"dns", &net.DNSError{Err: "synthetic-private-error", Name: "synthetic-private-host", IsNotFound: true}, "credential_error=dns"},
+		{"connection", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, "credential_error=connection_refused"},
+		{"TLS", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, "credential_error=tls_verification"},
+		{"permission", &os.PathError{Op: "open", Path: "synthetic-private-path", Err: os.ErrPermission}, "credential_error=local_permission"},
+		{"expiry", &time.ParseError{Value: "synthetic-private-expiry"}, "credential_error=invalid_expiration"},
+		{"generic SDK", errors.New("failed to parse profile: {\"secret\":\"synthetic-private-profile\"}"), "credential_error=provider_error"},
+		{"STS denial", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"11111111-2222-3333-4444-555555555555","Message":"synthetic-private-message https://sts/?Signature=synthetic-signature"}`), `sts_code="NoPermission" sts_request_id="11111111-2222-3333-4444-555555555555"`},
+		{"untrusted STS code", errors.New(`refresh session token failed: {"Code":"synthetic-private-code","RequestId":"11111111-2222-3333-4444-555555555555"}`), `sts_code="UpstreamError"`},
+		{"secret request ID", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"synthetic-source-sk"}`), `sts_request_id=""`},
+		{"body secret request ID", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"11111111-2222-3333-4444-555555555555","AccessKeySecret":"11111111-2222-3333-4444-555555555555"}`), `sts_request_id=""`},
+		{"nested secret request ID", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"11111111-2222-3333-4444-555555555555","Credentials":{"AccessKeySecret":"11111111-2222-3333-4444-555555555555"}}`), `sts_request_id=""`},
+		{"secret array request ID", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"11111111-2222-3333-4444-555555555555","Credentials":[{"security_token":"11111111-2222-3333-4444-555555555555"}]}`), `sts_request_id=""`},
+		{"duplicate secret field", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"11111111-2222-3333-4444-555555555555","AccessKeySecret":"11111111-2222-3333-4444-555555555555","AccessKeySecret":""}`), `sts_code="UpstreamError" sts_request_id=""`},
+		{"arbitrary non-UUID ID", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"synthetic-unknown-secret"}`), `sts_request_id=""`},
+		{"malformed STS body", errors.New(`refresh session token failed: {"Code":"synthetic-private-code"`), `sts_code="UpstreamError" sts_request_id=""`},
+		{"oversized STS body", errors.New("refresh session token failed: " + strings.Repeat("synthetic-private", 1024)), `sts_code="UpstreamError" sts_request_id=""`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CredentialFailure("sts_assume_role", tc.err, known)
+			if !errors.Is(err, errCredentialUnavailable) || err.Error() != errCredentialUnavailable.Error() {
+				t.Fatal("credential failure changed the safe public contract")
+			}
+			fields := CredentialDiagnosticFields(err)
+			if !strings.Contains(fields, tc.want) || !strings.Contains(fields, "credential_stage=sts_assume_role") {
+				t.Fatalf("missing diagnostic fields: %s", fields)
+			}
+			for _, value := range []string{"synthetic-private", "synthetic-signature", "synthetic-source", "synthetic-body-secret", "https://"} {
+				if strings.Contains(fields, value) || strings.Contains(fmt.Sprintf("%+v", err), value) {
+					t.Fatal("credential diagnostics retained secret-bearing error text")
+				}
+			}
+			if CredentialDiagnosticFields(GatewayCredentialError(err)) != fields {
+				t.Fatal("gateway wrapper lost credential diagnostics")
+			}
+		})
+	}
+	unknown := CredentialFailure("synthetic-private-stage", errors.New("synthetic-private-error"), nil)
+	if !strings.Contains(CredentialDiagnosticFields(unknown), "credential_stage=credential_fetch") {
+		t.Fatal("untrusted stage was retained")
+	}
+	if CredentialDiagnosticFields(errors.New("synthetic-private-error")) != "" {
+		t.Fatal("raw error was reflected as diagnostics")
+	}
+}
+
+func TestCredentialProviderKeepsFailureStage(t *testing.T) {
+	isolateCredentialChain(t)
+	cause := CredentialFailure("base_credential", context.DeadlineExceeded, nil)
+	for _, wrapped := range []error{cause, fmt.Errorf("synthetic-private-wrapper: %w", cause), errors.Join(cause, errors.New("synthetic-private-joined-error"))} {
+		provider := &lockedCredentialProvider{Credential: &changingCredentialProvider{err: wrapped}}
+		_, err := CredentialFromProvider(provider)
+		if !strings.Contains(CredentialDiagnosticFields(err), "credential_stage=base_credential") {
+			t.Fatal("nested SDK wrapper lost the failure stage")
+		}
+		if strings.Contains(fmt.Sprintf("%+v", err), "synthetic-private") {
+			t.Fatal("raw error wrapper or sibling was retained")
+		}
+	}
+	for _, provider := range []credential.Credential{nil, &changingCredentialProvider{model: credentialTestModel("", "", "")}} {
+		_, err := CredentialFromProvider(provider)
+		if !strings.Contains(CredentialDiagnosticFields(err), "credential_error=invalid_model") {
+			t.Fatal("invalid model diagnostic missing")
+		}
+	}
+}
+
+func TestRequestLogIDRejectsUntrustedValues(t *testing.T) {
+	ctx, ids := WithRequestIDs(context.Background())
+	for _, value := range []string{"", "private-id", "2566d55e\nFORGED", "https://secret", "2566d55e"} {
+		ids.SetLogID(value)
+		want := "-"
+		if value == "2566d55e" {
+			want = value
+		}
+		if got := RequestLogID(ctx); got != want {
+			t.Fatalf("log ID: got %q want %q", got, want)
+		}
 	}
 }
 

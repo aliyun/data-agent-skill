@@ -973,6 +973,61 @@ func TestInstallationE2ERootDefaults(t *testing.T) {
 	}
 }
 
+func TestInstallationE2ESTSFailureDiagnostics(t *testing.T) {
+	multi, _ := installationExamples(t)
+	f := newInstallationFixture(t, false)
+	original := f.server.Config.Handler
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		if r.Form.Get("Action") != "AssumeRole" {
+			original.ServeHTTP(w, r)
+			return
+		}
+		f.mu.Lock()
+		f.records = append(f.records, installationRecord{Action: "AssumeRole", Params: r.Form})
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"Code": "NoPermission", "RequestId": "33333333-4444-5555-6666-777777777777", "Message": installationBaseSK + " " + installationSalesToken + " https://sts/?Signature=private"})
+	})
+	p := startInstallationProcess(t, f, "streamable-http", multi, false)
+	headers := http.Header{"X-Aily-Token": {installationSalesToken}, "X-Aily-User": {"synthetic-private-user"}}
+	protocol := installationConnect(t, p, headers)
+	payload := installationCall(t, p, protocol, "data_agent_list_workspaces", nil, true)
+	if !strings.HasPrefix(string(payload), "Gateway credentials unavailable.") || bytes.Contains(payload, []byte("NoPermission")) {
+		t.Fatal("safe caller error contract changed")
+	}
+	if records := f.snapshot(); len(records) != 1 || records[0].Action != "AssumeRole" {
+		t.Fatal("failed STS initialization called Data Agent")
+	}
+	logs, err := os.ReadFile(filepath.Join(p.dir, "server.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"tenant resolution failed", "credential_stage=sts_assume_role", "credential_error=sts_api_error", `sts_code="NoPermission"`, `sts_request_id="33333333-4444-5555-6666-777777777777"`, `upstream_agent="aily_sales"`, "role_arn=", "sts_endpoint=", "sessions_dir=", "process_uid="} {
+		if !bytes.Contains(logs, []byte(field)) {
+			t.Fatalf("missing %s in diagnostics", field)
+		}
+	}
+	for _, line := range strings.Split(string(logs), "\n") {
+		if strings.Contains(line, "tenant resolution failed") {
+			end := strings.IndexByte(line, ']')
+			start := strings.LastIndex(line[:end], "[req:")
+			if start < 0 || !bytes.Contains(payload, []byte(line[start:end+1])) {
+				t.Fatal("tenant failure log is not correlated with the caller error")
+			}
+		}
+	}
+	for _, secret := range []string{installationBaseAK, installationBaseSK, installationBaseSTS, installationSalesToken, "synthetic-private-user", "Signature=private"} {
+		if bytes.Contains(logs, []byte(secret)) {
+			t.Fatal("STS diagnostic log leaked credential or raw identity")
+		}
+	}
+}
+
 func TestInstallationOutboundIsolation(t *testing.T) {
 	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	defer fixture.Close()

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"regexp"
@@ -69,7 +70,7 @@ func (t *Tenant) currentCredential() *dataagent.Credential {
 	defer t.mu.Unlock()
 	current, err := dataagent.CredentialFromProvider(t.provider)
 	if err != nil {
-		log.Printf("tenant credential refresh failed (using last snapshot)")
+		log.Printf("tenant credential refresh failed fallback=last_snapshot%s", dataagent.CredentialDiagnosticFields(err))
 		return t.snapshot
 	}
 	t.snapshot = current
@@ -80,7 +81,7 @@ func (t *Tenant) strictCredential() (*dataagent.Credential, error) {
 	defer t.mu.Unlock()
 	current, err := dataagent.CredentialFromProvider(t.provider)
 	if err != nil {
-		return nil, &dataagent.GatewayError{Code: "GATEWAY_CREDENTIAL_ERROR", Message: "Gateway credentials unavailable."}
+		return nil, dataagent.GatewayCredentialError(err)
 	}
 	t.snapshot = current
 	return current, nil
@@ -243,8 +244,10 @@ func (r *Registry) Resolve(ctx context.Context) (*Tenant, error) {
 	if auth == nil || auth.registry != r || !auth.principal.ExpiresAt.IsZero() && !time.Now().Before(auth.principal.ExpiresAt) {
 		return nil, gatewayFailure(caller, errAuthentication)
 	}
+	started := time.Now()
 	t, err := r.tenant(ctx, auth)
 	if err != nil {
+		r.logResolutionFailure(ctx, auth, err, time.Since(started))
 		return nil, gatewayFailure(caller, err)
 	}
 	if caller != nil {
@@ -264,7 +267,67 @@ func gatewayFailure(caller *GatewayCaller, err error) error {
 	if errors.Is(err, config.ErrIdentityGroupConflict) || errors.Is(err, config.ErrIdentityUnmapped) {
 		code, message = "GATEWAY_IDENTITY_UNMAPPED", "Gateway identity has no role mapping."
 	}
+	if code == "GATEWAY_CREDENTIAL_ERROR" && dataagent.CredentialDiagnosticFields(err) != "" {
+		return dataagent.GatewayCredentialError(err)
+	}
 	return &dataagent.GatewayError{Code: code, Message: message}
+}
+
+func (r *Registry) logResolutionFailure(ctx context.Context, auth *verifiedIdentity, err error, elapsed time.Duration) {
+	switch strings.ToLower(strings.TrimSpace(r.cfg.Log.Requests)) {
+	case "off", "none", "false", "0":
+		return
+	}
+	reason, message := "initialization_failed", "Tenant initialization failed."
+	var credentialError *dataagent.GatewayError
+	switch {
+	case errors.As(err, &credentialError) && credentialError.Code == "GATEWAY_CREDENTIAL_ERROR":
+		reason, message = "credentials_unavailable", "Tenant cloud credentials could not be obtained."
+	case errors.Is(err, errTenantStorage):
+		reason, message = "storage_ownership", "Tenant session directory ownership or integrity check failed."
+	case errors.Is(err, errInitTimeout), errors.Is(err, context.DeadlineExceeded):
+		reason, message = "initialization_timeout", "Tenant initialization exceeded its deadline."
+	case errors.Is(err, errBusy):
+		reason, message = "initialization_busy", "Tenant cache or initialization capacity is exhausted."
+	case errors.Is(err, errMappingChanged):
+		reason, message = "authorization_changed", "Tenant authorization differs from its cached context."
+	case errors.Is(err, errClosed):
+		reason, message = "registry_closed", "Tenant registry is closed."
+	case errors.Is(err, context.Canceled):
+		reason, message = "canceled", "Tenant initialization wait was canceled."
+	case errors.Is(err, os.ErrPermission):
+		reason, message = "storage_permission", "Tenant session directory access was denied."
+	}
+	source, claim := "legacy_mapping", r.cfg.Identity.SessionNameClaim
+	if auth.principal.UpstreamAgentID != "" {
+		source = "default_role"
+		claim = r.cfg.Identity.Agents[auth.principal.UpstreamAgentID].SessionNameClaim
+	}
+	diagnostic := dataagent.CredentialDiagnosticFields(err)
+	if diagnostic == "" {
+		diagnostic = fmt.Sprintf(" error_message=%q", message)
+	}
+	log.Printf("[req:%s] tenant resolution failed principal_id=%q upstream_agent=%q namespace=%q auth_mode=%q role_source=%s group=%q role_arn=%q region=%q sts_endpoint=%q session_name_claim=%q workspace_id=%q sessions_dir=%q process_uid=%d reason=%s duration=%s%s",
+		dataagent.RequestLogID(ctx), auth.principal.ID, r.logContextValue(auth.principal.UpstreamAgentID), r.logContextValue(auth.principal.Namespace), auth.principal.AuthMode,
+		source, r.logContextValue(auth.group), r.logContextValue(auth.mapped.RoleArn), r.logContextValue(r.cfg.Region), r.logContextValue(r.cfg.STSEndpoint()), claim,
+		r.logContextValue(auth.mapped.WorkspaceID), r.logContextValue(r.cfg.SessionsDir), os.Geteuid(), reason, elapsed.Round(time.Millisecond), diagnostic)
+}
+
+func (r *Registry) logContextValue(value string) string {
+	secrets := append([]string{r.cfg.Identity.AuthToken, r.cfg.Identity.LegacySharedSecret}, r.cfg.Identity.JWT.AllSecrets()...)
+	for _, agent := range r.cfg.Identity.Agents {
+		secrets = append(secrets, agent.AuthToken)
+		secrets = append(secrets, agent.JWT.AllSecrets()...)
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			value = strings.ReplaceAll(value, secret, "[redacted]")
+		}
+	}
+	if len(value) > 256 {
+		value = value[:256] + "...(truncated)"
+	}
+	return value
 }
 
 func sameAuthorization(t *Tenant, a *verifiedIdentity) bool {
@@ -535,18 +598,18 @@ func (p *rotatingRoleProvider) GetCredential() (*credential.CredentialModel, err
 	defer p.mu.Unlock()
 	base, err := dataagent.CredentialFromProvider(p.base)
 	if err != nil {
-		return nil, errors.New("base credential provider unavailable")
+		return nil, dataagent.CredentialFailure("base_credential", err, nil)
 	}
 	if p.role == nil || p.previous == nil || *base != *p.previous {
 		role, err := p.build(base)
 		if err != nil || role == nil {
-			return nil, errors.New("role credential provider unavailable")
+			return nil, dataagent.CredentialFailure("sts_provider_init", err, base)
 		}
 		p.role, p.previous = role, base
 	}
 	current, err := dataagent.CredentialFromProvider(p.role)
 	if err != nil {
-		return nil, errors.New("role credential provider unavailable")
+		return nil, dataagent.CredentialFailure("sts_assume_role", err, base)
 	}
 	return &credential.CredentialModel{AccessKeyId: &current.AccessKeyID, AccessKeySecret: &current.AccessKeySecret, SecurityToken: &current.SecurityToken}, nil
 }

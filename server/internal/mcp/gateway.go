@@ -125,6 +125,8 @@ func (s *Server) withGateway(spec gatewayToolSpec) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		started := time.Now()
 		envelope := gatewayEnvelope{Status: "ERROR", RequestID: newRequestID()}
+		ctx, requestIDs := dataagent.WithRequestIDs(ctx)
+		requestIDs.SetLogID(envelope.RequestID)
 		var caller *tenant.GatewayCaller
 		defer func() { s.logGatewayCall(ctx, spec, caller, envelope, started) }()
 		fail := func(err error, code, message string) (*mcp.CallToolResult, error) {

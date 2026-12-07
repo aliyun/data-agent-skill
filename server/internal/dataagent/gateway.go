@@ -56,6 +56,7 @@ type GatewayError struct {
 	Message   string
 	RequestID string
 	Retryable bool
+	cause     error
 }
 
 const (
@@ -96,6 +97,7 @@ func gatewayMessage(code string) string {
 
 // Formatting an error must not reflect arbitrary Message or RequestID values.
 func (e *GatewayError) Error() string { return gatewayMessage(e.Code) }
+func (e *GatewayError) Unwrap() error { return e.cause }
 
 func gatewayError(code, id string, retryable bool) *GatewayError {
 	return &GatewayError{Code: code, Message: gatewayMessage(code), RequestID: id, Retryable: retryable}

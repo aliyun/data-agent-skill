@@ -79,6 +79,24 @@ func (ids *RequestIDs) SetLogID(id string) {
 	ids.logID = id
 }
 
+func RequestLogID(ctx context.Context) string {
+	ids, _ := ctx.Value(requestIDsKey{}).(*RequestIDs)
+	if ids == nil {
+		return "-"
+	}
+	ids.mu.Lock()
+	defer ids.mu.Unlock()
+	if len(ids.logID) != 8 {
+		return "-"
+	}
+	for _, ch := range ids.logID {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return "-"
+		}
+	}
+	return ids.logID
+}
+
 // Snapshot returns an independent copy in response-completion order.
 func (ids *RequestIDs) Snapshot() []APIRequest {
 	ids.mu.Lock()

@@ -538,6 +538,128 @@ func TestRoleProviderTracksDynamicBaseAndNeverDowngrades(t *testing.T) {
 	}
 }
 
+func TestRoleProviderRetainsBaseAndSTSFailureDiagnostics(t *testing.T) {
+	for _, baseFailure := range []bool{true, false} {
+		base := &mutableProvider{value: &dataagent.Credential{AccessKeyID: "synthetic-ak", AccessKeySecret: "synthetic-sk", SecurityToken: "synthetic-sts"}}
+		role := &mutableProvider{err: errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"synthetic-sk","Message":"synthetic-raw-message"}`)}
+		p := &rotatingRoleProvider{base: base, build: func(*dataagent.Credential) (credential.Credential, error) { return role, nil }}
+		want := "credential_stage=sts_assume_role"
+		if baseFailure {
+			base.err = context.DeadlineExceeded
+			want = "credential_stage=base_credential"
+		}
+		_, err := dataagent.CredentialFromProvider(p)
+		fields := dataagent.CredentialDiagnosticFields(err)
+		if !strings.Contains(fields, want) || strings.Contains(fields, "synthetic-sk") || strings.Contains(fields, "synthetic-raw-message") {
+			t.Fatalf("unsafe or missing diagnostics: %s", fields)
+		}
+		if !baseFailure && !strings.Contains(fields, `sts_code="NoPermission"`) {
+			t.Fatal("STS error code was lost")
+		}
+		if baseFailure && role.calls != 0 {
+			t.Fatal("base failure fell back to the role provider")
+		}
+	}
+}
+
+func TestTenantResolutionFailureLogsCredentialContext(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		cfg := config.Config{Region: "cn-hangzhou", SessionsDir: t.TempDir(), STS: config.STS{Endpoint: "sts-vpc.cn-shanghai.aliyuncs.com", SessionExpiration: 3600}, Identity: config.Identity{Enabled: true, RequireIdentity: true, Namespace: "test-domain"}}
+		cfg.Identity.AuthToken = testAuthToken
+		cfg.Identity.Default = &config.IdentityGroup{RoleArn: "acs:ram::123456789012:role/synthetic"}
+		auth := WithIdentity(context.Background(), "synthetic-private-user", "", testAuthToken)
+		if multi {
+			cfg.Identity.AuthToken, cfg.Identity.Default = "", nil
+			cfg.Identity.DefaultRole = &config.DefaultRole{RoleArn: "acs:ram::123456789012:role/synthetic"}
+			cfg.Identity.Agents = map[string]config.IdentityAgent{"feishu": {AuthToken: testAuthToken, Headers: config.IdentityHeaders{Token: "X-Token", User: "X-User"}}}
+			auth = WithIdentityHeaders(context.Background(), http.Header{"X-Token": {testAuthToken}, "X-User": {"synthetic-private-user"}})
+		}
+		cfg.ApplyDefaults()
+		r := NewRegistry(context.Background(), cfg, nil)
+		r.newProviderFn = func(string, string) (credential.Credential, error) {
+			return &rotatingRoleProvider{base: &mutableProvider{err: context.DeadlineExceeded}}, nil
+		}
+		verified, err := r.Authenticate(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, ids := dataagent.WithRequestIDs(verified)
+		ids.SetLogID("2566d55e")
+		var logs bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logs)
+		_, failure := r.Resolve(ctx)
+		log.SetOutput(previous)
+		_ = r.Close()
+		if failure == nil || failure.Error() != "Gateway credentials unavailable." {
+			t.Fatalf("caller error changed: %v", failure)
+		}
+		out := logs.String()
+		for _, field := range []string{"[req:2566d55e]", "principal_id=", `role_arn="acs:ram::123456789012:role/synthetic"`, `sts_endpoint="sts-vpc.cn-shanghai.aliyuncs.com"`, "process_uid=", "sessions_dir=", "reason=credentials_unavailable", "credential_stage=base_credential", "credential_error=timeout"} {
+			if !strings.Contains(out, field) {
+				t.Fatalf("missing %s: %s", field, out)
+			}
+		}
+		if multi && !strings.Contains(out, `upstream_agent="feishu"`) {
+			t.Fatal("verified access-party context missing")
+		}
+		if strings.Contains(out, "synthetic-private-user") || strings.Contains(out, testAuthToken) {
+			t.Fatal("raw identity or token was logged")
+		}
+		if strings.Count(out, "\n") != 1 {
+			t.Fatal("resolution failure log is not a single line")
+		}
+	}
+}
+
+func TestTenantResolutionFailureHonorsRequestLogOff(t *testing.T) {
+	for _, level := range []string{"off", "none", "false", "0"} {
+		cfg := config.Config{SessionsDir: t.TempDir(), Log: config.Log{Requests: level}, Identity: config.Identity{Enabled: true, RequireIdentity: true, AuthToken: testAuthToken, Default: &config.IdentityGroup{RoleArn: "synthetic-role"}}}
+		cfg.ApplyDefaults()
+		r := NewRegistry(context.Background(), cfg, nil)
+		r.newProviderFn = func(string, string) (credential.Credential, error) {
+			return &rotatingRoleProvider{base: &mutableProvider{err: context.DeadlineExceeded}}, nil
+		}
+		verified, err := r.Authenticate(WithIdentity(context.Background(), "synthetic-user", "", testAuthToken))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, ids := dataagent.WithRequestIDs(verified)
+		ids.SetLogID("2566d55e")
+		var logs bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logs)
+		_, failure := r.Resolve(ctx)
+		log.SetOutput(previous)
+		_ = r.Close()
+		if failure == nil || logs.Len() != 0 {
+			t.Fatalf("request logging %s was ignored: %s", level, logs.String())
+		}
+	}
+}
+
+func TestTenantFailureLogContextRedactsSecretsAndControls(t *testing.T) {
+	r := &Registry{cfg: config.Config{Identity: config.Identity{AuthToken: "synthetic-platform-secret", Agents: map[string]config.IdentityAgent{"feishu": {AuthToken: "synthetic-agent-secret", JWT: config.AgentJWT{JWT: config.JWT{Secret: "synthetic-signing-secret"}}}}}}}
+	for _, secret := range []string{"synthetic-platform-secret", "synthetic-agent-secret", "synthetic-signing-secret"} {
+		if got := r.logContextValue("path/" + secret); strings.Contains(got, secret) || !strings.Contains(got, "[redacted]") {
+			t.Fatal("configured credential retained in context")
+		}
+	}
+	if len(r.logContextValue(strings.Repeat("x", 1000))) > 280 {
+		t.Fatal("unbounded log context")
+	}
+	r.cfg.SessionsDir = "directory\nFORGED"
+	auth := &verifiedIdentity{principal: Principal{ID: strings.Repeat("a", 64), AuthMode: "headers"}}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	r.logResolutionFailure(context.Background(), auth, errTenantStorage, time.Millisecond)
+	log.SetOutput(previous)
+	if strings.Count(logs.String(), "\n") != 1 || !strings.Contains(logs.String(), "reason=storage_ownership") || !strings.Contains(logs.String(), `directory\nFORGED`) {
+		t.Fatal("directory error diagnostics were lost or forged a line")
+	}
+}
+
 func TestGatewayConcurrentCallersDoNotShareIdentity(t *testing.T) {
 	r, _ := identityRegistry(t, config.Identity{Enabled: true, AuthToken: testAuthToken, Default: &config.IdentityGroup{RoleArn: "acs:ram::123:role/shared"}})
 	var wg sync.WaitGroup

@@ -115,6 +115,7 @@ type callRecord struct {
 	identity string
 	start    time.Time
 	stage    string
+	cause    error
 	upstream *dataagent.RequestIDs
 }
 
@@ -165,6 +166,11 @@ func (r *callRecord) finish(res *mcp.CallToolResult, err error) {
 			kind = diagnosticErrorKind(err)
 		}
 		detail += fmt.Sprintf(" stage=%s error=%s", r.stage, kind)
+		cause := err
+		if cause == nil {
+			cause = r.cause
+		}
+		detail += dataagent.CredentialDiagnosticFields(cause)
 	}
 	if r.upstream != nil {
 		requests := r.upstream.LogSnapshot()

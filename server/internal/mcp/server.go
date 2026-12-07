@@ -291,6 +291,9 @@ func (s *Server) withTenant(h func(*Server, context.Context, mcp.CallToolRequest
 		}
 		mgr, client, defaults, err := s.resolve(ctx)
 		if err != nil {
+			if rec != nil {
+				rec.cause = err
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if mgr == nil || client == nil {

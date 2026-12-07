@@ -17,6 +17,7 @@ import (
 
 	"github.com/alibabacloud/data-agent-mcp-server/internal/config"
 	"github.com/alibabacloud/data-agent-mcp-server/internal/dataagent"
+	"github.com/alibabacloud/data-agent-mcp-server/internal/session"
 	"github.com/alibabacloud/data-agent-mcp-server/internal/tenant"
 )
 
@@ -224,6 +225,34 @@ func TestToolFailureAndUpstreamLogShareRequestID(t *testing.T) {
 	for _, value := range []string{cred.AccessKeyID, cred.AccessKeySecret, "synthetic-private-message"} {
 		if strings.Contains(out, value) {
 			t.Fatal("raw credentials or response content leaked into logs")
+		}
+	}
+}
+
+func TestTenantCredentialFailureCompletionIncludesSafeCause(t *testing.T) {
+	s := New(nil, nil, "test")
+	s.SetRequestLogLevel(RequestLogBasic)
+	s.SetResolver(func(context.Context) (*session.Manager, *dataagent.Client, SessionDefaults, error) {
+		cause := dataagent.CredentialFailure("sts_assume_role", errors.New(`refresh session token failed: {"Code":"NoPermission","RequestId":"22222222-3333-4444-5555-666666666666","Message":"synthetic-secret-token https://sts/?Signature=synthetic-signature"}`), nil)
+		return nil, nil, SessionDefaults{}, dataagent.GatewayCredentialError(cause)
+	})
+	out := captureLog(t, func() {
+		result, err := s.withTenant((*Server).handleListWorkspaces)(context.Background(), callReq("data_agent_list_workspaces", nil))
+		if err != nil || result == nil || !result.IsError || !strings.HasPrefix(resultText(result), "Gateway credentials unavailable.") {
+			t.Fatal("public tool error contract changed")
+		}
+		if strings.Contains(resultText(result), "NoPermission") || strings.Contains(resultText(result), "synthetic-secret") {
+			t.Fatal("server-only diagnostics leaked into tool response")
+		}
+	})
+	for _, field := range []string{"stage=tenant", "credential_stage=sts_assume_role", `sts_code="NoPermission"`, `sts_request_id="22222222-3333-4444-5555-666666666666"`, "STS rejected the AssumeRole request."} {
+		if !strings.Contains(out, field) {
+			t.Fatalf("missing %s in %s", field, out)
+		}
+	}
+	for _, secret := range []string{"synthetic-secret-token", "synthetic-signature", "https://sts/"} {
+		if strings.Contains(out, secret) {
+			t.Fatal("raw SDK error leaked")
 		}
 	}
 }
