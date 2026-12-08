@@ -29,8 +29,9 @@ MCP_TRANSPORT=streamable-http MCP_PORT=61026 \
 
 完整字段见 [config.yaml.example](config.yaml.example)和 [.env.example](.env.example)，默认 identity／网关关闭。
 
-- 支持覆盖的字段按 **进程环境 > `.env` > YAML/JSON > 默认值** 加载。显式指定 `DATA_AGENT_CONFIG / DATA_AGENT_ENV_FILE`，避免依赖工作目录。
-- 云身份使用 SDK 默认凭证链；远程基础身份需能 AssumeRole，目标角色需相应 API 和数据权限。静态 STS 值不会自行续期。
+- 支持覆盖的字段按 **非空进程环境 > 指定环境文件 > 当前目录 `.env` > YAML/JSON > 默认值** 加载。环境文件可补齐空变量，但显式空 `IDENTITY_SESSION_NAME_PREFIX` 保留；所有文件仍需通过密钥文件检查。建议显式指定路径，并避免工作目录遗留无关 `.env`。
+- 云身份使用 SDK 默认凭证链，支持 CLI `AK/StsToken` profile；未设置 `current` 时兼容名为 `default` 的 profile，显式 `ALIBABA_CLOUD_PROFILE` 优先。远程基础身份需能 AssumeRole；静态 STS 值不会自行续期。
+- SDK 首次获取会按链尝试其他来源，缓存 provider 后的刷新失败不重新选源。严格网关不回退快照，旧分析客户端保留原有快照回退；本次未改变该边界。
 - 含密钥文件默认要求可信目录、进程用户拥有的普通文件及 POSIX 0600/0400 权限。过渡开关不应长期使用，详见[密钥文件要求](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#secret-files)。
 - 根级 `workspace_id/custom_agent_id/mode` 是业务默认值，不是权限白名单。`mode` 优先级为工具参数 > 原有组配置 > 根级 > 工具默认；空值时文件分析 `pro`、其余 `auto`，无 mode 环境变量。
 - `work_mode=ANALYSIS/CHAT` 独立于分析深度，只在新会话首条消息生效，不改变确认规则。

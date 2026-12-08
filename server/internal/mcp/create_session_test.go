@@ -18,11 +18,15 @@ type captureManager struct {
 	sessionManager // embedded: the unused methods are never called here
 	got            session.CreateOpts
 	called         bool
+	state          *session.State
 }
 
 func (m *captureManager) CreateSession(_ context.Context, opts session.CreateOpts) (*session.State, error) {
 	m.got = opts
 	m.called = true
+	if m.state != nil {
+		return m.state, nil
+	}
 	return &session.State{SessionID: "sess-1", Status: session.StatusRunning, Mode: opts.Mode}, nil
 }
 
@@ -52,6 +56,40 @@ func newCreateServer(groupAgent, serverAgent string) *Server {
 		mgr:           &captureManager{},
 		defaults:      SessionDefaults{CustomAgentID: groupAgent},
 		customAgentID: serverAgent,
+	}
+}
+
+func TestCreateSessionConcurrentStateResponse(t *testing.T) {
+	state := &session.State{SessionID: "sess-concurrent", Status: session.StatusRunning, Mode: "lite", AutoConfirm: true}
+	server := &Server{mgr: &captureManager{state: state}, customAgentID: "synthetic-agent"}
+	started, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				state.StartTurn("synthetic-turn")
+				state.SetStatus(session.StatusWaitingInput)
+			}
+		}
+	}()
+	<-started
+	defer func() { close(stop); <-done }()
+	for i := 0; i < 1000; i++ {
+		result, err := server.handleCreateSession(context.Background(), createReq(map[string]any{"query": "synthetic query", "mode": "lite"}))
+		if err != nil || result.IsError {
+			t.Fatal("create response failed during state updates")
+		}
+		payload := decodeResult(t, result)
+		if len(payload) != 4 || payload["session_id"] != "sess-concurrent" || payload["mode"] != "lite" || payload["auto_confirm"] != true {
+			t.Fatal("concurrent create response changed its schema or session settings")
+		}
+		if payload["status"] != string(session.StatusRunning) && payload["status"] != string(session.StatusWaitingInput) {
+			t.Fatal("concurrent create response returned an invalid status")
+		}
 	}
 }
 

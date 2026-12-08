@@ -209,11 +209,12 @@ func (s *Server) handleCreateSession(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError(fmt.Sprintf("failed to create session: %v", err)), nil
 	}
 
+	snapshot := state.Snapshot()
 	return jsonResult(map[string]any{
-		"session_id":   state.SessionID,
-		"status":       state.Status,
-		"mode":         state.Mode,
-		"auto_confirm": state.AutoConfirm,
+		"session_id":   snapshot.SessionID,
+		"status":       snapshot.Status,
+		"mode":         snapshot.Mode,
+		"auto_confirm": snapshot.AutoConfirm,
 	})
 }
 

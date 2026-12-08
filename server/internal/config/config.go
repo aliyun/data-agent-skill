@@ -3,8 +3,8 @@
 //
 // Priority (highest wins): env vars > .env file > YAML config > defaults.
 // The .env file is loaded first into the process environment (without
-// overriding variables that are already set), so a single lookup through
-// os.Getenv covers both sources.
+// overriding nonempty variables or an explicitly empty session-name prefix).
+// A single os.Getenv lookup covers both sources.
 package config
 
 import (
@@ -240,14 +240,13 @@ func homeDir() string {
 	return os.TempDir()
 }
 
-// LoadDotEnv loads KEY=VALUE pairs into the process environment without
-// overriding variables that are already set. Search order:
-// $DATA_AGENT_ENV_FILE, then ./.env. Missing files are silently skipped.
+// Validate every file before mutation and preserve an explicitly empty audit prefix.
 func LoadDotEnv() error {
 	paths := []string{".env"}
 	if p := os.Getenv("DATA_AGENT_ENV_FILE"); p != "" {
-		paths = []string{p}
+		paths = []string{p, ".env"}
 	}
+	var files []map[string]string
 	for _, p := range paths {
 		data, err := readConfigFile(p, dotenvContainsSecret)
 		if os.IsNotExist(err) {
@@ -256,15 +255,19 @@ func LoadDotEnv() error {
 		if err != nil {
 			return fmt.Errorf("dotenv: %w", errSecretFile)
 		}
-		for key, value := range dotenvValues(data) {
-			// A loaded file must not relax checks on files read later.
+		files = append(files, dotenvValues(data))
+	}
+	for _, values := range files {
+		for key, value := range values {
+			// A loaded file must not relax checks on other configuration files.
 			if key == "DOTENV_UNSAFE_FILES_ALLOW" {
 				continue
 			}
-			if _, set := os.LookupEnv(key); !set {
-				if err := os.Setenv(key, value); err != nil {
-					return errors.New("invalid dotenv entry")
-				}
+			if current, set := os.LookupEnv(key); set && (current != "" || key == "IDENTITY_SESSION_NAME_PREFIX") {
+				continue
+			}
+			if err := os.Setenv(key, value); err != nil {
+				return errors.New("invalid dotenv entry")
 			}
 		}
 	}

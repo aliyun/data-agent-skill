@@ -370,9 +370,53 @@ func TestSecretPlaceholderAndAliasBoundaries(t *testing.T) {
 	}
 }
 
+func TestDotEnvUnsafeFallbackRejectedBeforeMutation(t *testing.T) {
+	for _, optInFile := range []string{"neither", "explicit", "fallback"} {
+		for _, processFlag := range []string{"absent", "", "0"} {
+			t.Run("opt_in="+optInFile+"/process_flag="+processFlag, func(t *testing.T) {
+				dir := setupDotEnvTest(t)
+				if processFlag == "absent" {
+					if err := os.Unsetenv("DOTENV_UNSAFE_FILES_ALLOW"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					t.Setenv("DOTENV_UNSAFE_FILES_ALLOW", processFlag)
+				}
+				if err := os.Unsetenv("DATA_AGENT_WORKSPACE_ID"); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("DATA_AGENT_DMS_UNIT", "cn-shenzhen")
+				explicitBody := "DATA_AGENT_REGION=cn-shanghai\nDATA_AGENT_WORKSPACE_ID=synthetic-explicit-workspace\nDATA_AGENT_DMS_UNIT=cn-beijing\nIDENTITY_SESSION_NAME_PREFIX=\"\"\n"
+				fallbackBody := "IDENTITY_AUTH_TOKEN=synthetic-unsafe-fallback-token\nALIBABA_CLOUD_SECURITY_TOKEN=synthetic-unsafe-security-token\nDATA_AGENT_ENDPOINT=unsafe.example\n"
+				switch optInFile {
+				case "explicit":
+					explicitBody += "DOTENV_UNSAFE_FILES_ALLOW=1\n"
+				case "fallback":
+					fallbackBody += "DOTENV_UNSAFE_FILES_ALLOW=1\n"
+				}
+				explicit := filepath.Join(dir, "explicit.env")
+				if err := os.WriteFile(explicit, []byte(explicitBody), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(fallbackBody), 0644); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("DATA_AGENT_ENV_FILE", explicit)
+				before := os.Environ()
+				err := LoadDotEnv()
+				if !errors.Is(err, errSecretFile) || strings.Contains(err.Error(), "synthetic-unsafe-") {
+					t.Errorf("expected sanitized unsafe fallback rejection, got %v", err)
+				}
+				if !reflect.DeepEqual(before, os.Environ()) {
+					t.Error("unsafe fallback caused partial environment mutation or enabled the permission exception")
+				}
+			})
+		}
+	}
+}
+
 func TestDotEnvSecretCheckBeforeEnvironmentMutation(t *testing.T) {
-	clearEnv(t)
-	dir := t.TempDir()
+	dir := setupDotEnvTest(t)
 	path := filepath.Join(dir, "synthetic.env")
 	body := "IDENTITY_AUTH_TOKEN=synthetic-private-dotenv\nDATA_AGENT_REGION=cn-test\n"
 	if err := os.WriteFile(path, []byte(body), 0644); err != nil {

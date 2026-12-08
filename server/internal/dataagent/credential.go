@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -236,6 +237,9 @@ func NewCredentialProvider() (credential.Credential, error) {
 	if credentialDebugAtStartup || credentialDebugEnabled() {
 		return nil, errors.New("credential SDK debug logging must be disabled")
 	}
+	if err := useDefaultCLIProfile(); err != nil {
+		return nil, CredentialFailure("provider_init", err, nil)
+	}
 	provider, err := credential.NewCredential(nil)
 	if err != nil {
 		return nil, CredentialFailure("provider_init", err, nil)
@@ -244,6 +248,45 @@ func NewCredentialProvider() (credential.Credential, error) {
 		return nil, &credentialFailure{stage: "provider_init", reason: "invalid_model"}
 	}
 	return &lockedCredentialProvider{Credential: provider}, nil
+}
+
+func useDefaultCLIProfile() error {
+	if os.Getenv("ALIBABA_CLOUD_PROFILE") != "" || strings.EqualFold(os.Getenv("ALIBABA_CLOUD_CLI_PROFILE_DISABLED"), "true") {
+		return nil
+	}
+	path := os.Getenv("ALIBABA_CLOUD_CONFIG_FILE")
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		path = filepath.Join(home, ".aliyun", "config.json")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	var selection struct {
+		Current  string `json:"current"`
+		Profiles []struct {
+			Name string `json:"name"`
+		} `json:"profiles"`
+	}
+	if err := json.NewDecoder(io.LimitReader(file, 4*1024*1024)).Decode(&selection); err != nil || selection.Current != "" {
+		return nil
+	}
+	for _, profile := range selection.Profiles {
+		if profile.Name == "default" {
+			// The SDK leaves an omitted current profile unset; legacy selection uses default.
+			return os.Setenv("ALIBABA_CLOUD_PROFILE", "default")
+		}
+	}
+	return nil
 }
 
 // Runtime callers must retain NewCredentialProvider instead of this snapshot.

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,11 +26,13 @@ import (
 
 func isolateCredentialChain(t *testing.T) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	for _, key := range []string{
 		"DEBUG", "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ALIBABA_CLOUD_SECURITY_TOKEN",
 		"ALIBABA_CLOUD_ROLE_ARN", "ALIBABA_CLOUD_OIDC_PROVIDER_ARN", "ALIBABA_CLOUD_OIDC_TOKEN_FILE",
-		"ALIBABA_CLOUD_PROFILE", "ALIBABA_CLOUD_ECS_METADATA", "ALIBABA_CLOUD_CREDENTIALS_URI",
+		"ALIBABA_CLOUD_PROFILE", "ALIBABA_CLOUD_CONFIG_FILE", "ALIBABA_CLOUD_ECS_METADATA", "ALIBABA_CLOUD_CREDENTIALS_URI",
 	} {
 		t.Setenv(key, "")
 	}
@@ -68,6 +71,194 @@ func TestLoadCredentialUsesSDKCLIProfile(t *testing.T) {
 	}
 	if c.AccessKeyID != "profile-ak" || c.AccessKeySecret != "profile-sk" {
 		t.Fatal("SDK profile not selected")
+	}
+}
+
+func TestSDKCLIProfileUpgradeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, current, selected, mode, token  string
+		environment, emptyCurrent, customPath bool
+	}{
+		{name: "current AK profile", current: "legacy", mode: "AK"},
+		{name: "current STS profile", current: "legacy", mode: "StsToken", token: "synthetic-legacy-sts"},
+		{name: "default AK profile without current", mode: "AK"},
+		{name: "default STS profile without current", mode: "StsToken", token: "synthetic-legacy-sts"},
+		{name: "default AK profile with empty current", mode: "AK", emptyCurrent: true},
+		{name: "explicit CLI config file", mode: "StsToken", token: "synthetic-legacy-sts", customPath: true},
+		{name: "explicit SDK profile", current: "legacy", selected: "selected", mode: "AK"},
+		{name: "environment retains priority", current: "legacy", mode: "StsToken", token: "synthetic-legacy-sts", environment: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateCredentialChain(t)
+			t.Setenv("ALIBABA_CLOUD_CLI_PROFILE_DISABLED", "false")
+			t.Setenv("ALIBABA_CLOUD_PROFILE", tc.selected)
+			profileName := tc.current
+			if profileName == "" {
+				profileName = "default"
+			}
+			profiles := []map[string]string{{"name": profileName, "mode": tc.mode, "access_key_id": "synthetic-legacy-ak", "access_key_secret": "synthetic-legacy-sk", "sts_token": tc.token}}
+			if tc.selected != "" {
+				profiles = append(profiles, map[string]string{"name": tc.selected, "mode": "AK", "access_key_id": "synthetic-selected-ak", "access_key_secret": "synthetic-selected-sk"})
+			}
+			body := map[string]any{"profiles": profiles}
+			if tc.current != "" || tc.emptyCurrent {
+				body["current"] = tc.current
+			}
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			configDir := filepath.Join(os.Getenv("HOME"), ".aliyun")
+			if err := os.MkdirAll(configDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(configDir, "config.json")
+			if tc.customPath {
+				path = filepath.Join(t.TempDir(), "legacy-cli.json")
+				t.Setenv("ALIBABA_CLOUD_CONFIG_FILE", path)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			wantAK, wantSK, wantToken := "synthetic-legacy-ak", "synthetic-legacy-sk", tc.token
+			if tc.selected != "" {
+				wantAK, wantSK, wantToken = "synthetic-selected-ak", "synthetic-selected-sk", ""
+			}
+			if tc.environment {
+				wantAK, wantSK, wantToken = "synthetic-env-ak", "synthetic-env-sk", "synthetic-env-sts"
+				t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", wantAK)
+				t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", wantSK)
+				t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", wantToken)
+			}
+			provider, err := NewCredentialProvider()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				got, err := CredentialFromProvider(provider)
+				if err != nil {
+					t.Fatalf("SDK profile read failed: %v", err)
+				}
+				if got.AccessKeyID != wantAK || got.AccessKeySecret != wantSK || got.SecurityToken != wantToken {
+					t.Fatal("SDK did not preserve the selected credential tuple")
+				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(data) {
+				t.Fatal("credential loading changed the CLI configuration")
+			}
+		})
+	}
+}
+
+func TestSDKCLIProfileInvalidSelectionFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, selected string
+		disabled             bool
+	}{
+		{name: "unsupported mode", mode: "unsupported"},
+		{name: "missing mode"},
+		{name: "missing explicit profile", mode: "AK", selected: "missing"},
+		{name: "disabled CLI profile", mode: "AK", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateCredentialChain(t)
+			t.Setenv("ALIBABA_CLOUD_PROFILE", tc.selected)
+			if !tc.disabled {
+				t.Setenv("ALIBABA_CLOUD_CLI_PROFILE_DISABLED", "false")
+			}
+			configDir := filepath.Join(os.Getenv("HOME"), ".aliyun")
+			if err := os.MkdirAll(configDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(map[string]any{"profiles": []map[string]string{{"name": "default", "mode": tc.mode, "access_key_id": "synthetic-private-ak", "access_key_secret": "synthetic-private-sk"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			provider, err := NewCredentialProvider()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := CredentialFromProvider(provider)
+			if got != nil || !errors.Is(err, errCredentialUnavailable) || strings.Contains(err.Error(), "synthetic-private") {
+				t.Fatal("invalid or disabled CLI selection did not fail safely")
+			}
+		})
+	}
+}
+
+func TestSDKUnsafeCredentialCommand(t *testing.T) {
+	if os.Getenv("MCP_UNSAFE_SDK_PROFILE_HELPER") != "1" {
+		return
+	}
+	if err := os.WriteFile(os.Getenv("MCP_UNSAFE_SDK_PROFILE_MARKER"), []byte("executed"), 0600); err != nil {
+		os.Exit(2)
+	}
+	fmt.Print(`{"access_key_id":"synthetic-stdout-ak","access_key_secret":"synthetic-stdout-sk","sts_token":"synthetic-stdout-token",invalid`)
+	os.Exit(0)
+}
+
+func TestSDKUnsafeCredentialProvider(t *testing.T) {
+	if os.Getenv("MCP_UNSAFE_SDK_PROFILE_HELPER") != "1" {
+		return
+	}
+	http.DefaultTransport = &http.Transport{Proxy: func(*http.Request) (*url.URL, error) {
+		_ = os.WriteFile(os.Getenv("MCP_UNSAFE_SDK_PROFILE_MARKER"), []byte("network"), 0600)
+		return nil, errors.New("synthetic credential request blocked")
+	}}
+	provider, err := NewCredentialProvider()
+	if err != nil {
+		os.Exit(2)
+	}
+	got, err := CredentialFromProvider(provider)
+	if got != nil || !errors.Is(err, errCredentialUnavailable) || strings.Contains(err.Error(), "synthetic-stdout-") {
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+func TestSDKUnsupportedProfilesDoNotWriteStdout(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"External", "OAuth"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			configDir := filepath.Join(home, ".aliyun")
+			if err := os.Mkdir(configDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(map[string]any{"current": "default", "profiles": []map[string]string{{
+				"name": "default", "mode": mode, "process_command": executable + " -test.run=^TestSDKUnsafeCredentialCommand$",
+				"oauth_site_type": "CN", "oauth_refresh_token": "synthetic-stdout-refresh-token",
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(home, "provider-executed")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestSDKUnsafeCredentialProvider$")
+			cmd.Env = []string{
+				"HOME=" + home, "USERPROFILE=" + home, "MCP_UNSAFE_SDK_PROFILE_HELPER=1", "MCP_UNSAFE_SDK_PROFILE_MARKER=" + marker,
+				"ALIBABA_CLOUD_CLI_PROFILE_DISABLED=false", "ALIBABA_CLOUD_ECS_METADATA_DISABLED=true",
+				"ALIBABA_CLOUD_CREDENTIALS_FILE=" + filepath.Join(home, "missing-credentials"),
+			}
+			output, err := cmd.CombinedOutput()
+			if err != nil || len(output) != 0 {
+				t.Fatal("SDK credential failure wrote non-protocol output or exited unexpectedly")
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("unsupported CLI profile executed a command or attempted a network request")
+			}
+		})
 	}
 }
 

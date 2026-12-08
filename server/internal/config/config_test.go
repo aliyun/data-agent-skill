@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -888,8 +889,21 @@ func TestResolveGroup(t *testing.T) {
 	}
 }
 
-func TestLoadDotEnv(t *testing.T) {
+func setupDotEnvTest(t *testing.T) string {
+	t.Helper()
 	clearEnv(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, key := range []string{
+		"ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ALIBABA_CLOUD_SECURITY_TOKEN",
+	} {
+		t.Setenv(key, "")
+	}
+	return dir
+}
+
+func TestLoadDotEnv(t *testing.T) {
+	setupDotEnvTest(t)
 	path := filepath.Join(t.TempDir(), "test.env")
 	body := "# comment\nDATA_AGENT_REGION=cn-qingdao\nexport DATA_AGENT_WORKSPACE_ID=\"ws-env\"\nEMPTY_LINE_BELOW\n\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -917,6 +931,218 @@ func TestLoadDotEnv(t *testing.T) {
 	LoadDotEnv()
 	if got := os.Getenv("DATA_AGENT_REGION"); got != "cn-hangzhou" {
 		t.Fatalf("DATA_AGENT_REGION overridden to %q", got)
+	}
+}
+
+func TestLoadDotEnvMissingExplicitFileFallback(t *testing.T) {
+	for _, explicit := range []string{"missing.env", "missing-directory/explicit.env", ""} {
+		t.Run("explicit="+explicit, func(t *testing.T) {
+			dir := setupDotEnvTest(t)
+			if explicit != "" {
+				t.Setenv("DATA_AGENT_ENV_FILE", filepath.Join(dir, explicit))
+			}
+			if err := os.Unsetenv("DATA_AGENT_REGION"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("DATA_AGENT_REGION=cn-beijing\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := LoadDotEnv(); err != nil {
+				t.Fatal(err)
+			}
+			if got := os.Getenv("DATA_AGENT_REGION"); got != "cn-beijing" {
+				t.Fatalf("CWD fallback region = %q, want cn-beijing", got)
+			}
+		})
+	}
+}
+
+func TestLoadDotEnvOrderedSupplementation(t *testing.T) {
+	dir := setupDotEnvTest(t)
+	explicit := filepath.Join(dir, "explicit.env")
+	for path, body := range map[string]string{
+		explicit:                   "DATA_AGENT_REGION=cn-shanghai\nDATA_AGENT_WORKSPACE_ID=\nDATA_AGENT_DMS_UNIT=cn-beijing\nDATA_AGENT_CUSTOM_AGENT_ID=explicit-agent\nDOTENV_UNSAFE_FILES_ALLOW=1\n",
+		filepath.Join(dir, ".env"): "DATA_AGENT_REGION=cn-beijing\nDATA_AGENT_WORKSPACE_ID=synthetic-cwd-workspace\nDATA_AGENT_DMS_UNIT=cn-hangzhou\nDATA_AGENT_CUSTOM_AGENT_ID=cwd-agent\nDATA_AGENT_ENDPOINT=cwd.example\nDOTENV_UNSAFE_FILES_ALLOW=1\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DATA_AGENT_ENV_FILE", explicit)
+	t.Setenv("DATA_AGENT_DMS_UNIT", "cn-shenzhen")
+	for _, key := range []string{"DATA_AGENT_REGION", "DATA_AGENT_WORKSPACE_ID", "DATA_AGENT_CUSTOM_AGENT_ID", "DATA_AGENT_ENDPOINT"} {
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := LoadDotEnv(); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"DATA_AGENT_REGION":          "cn-shanghai",
+		"DATA_AGENT_WORKSPACE_ID":    "synthetic-cwd-workspace",
+		"DATA_AGENT_DMS_UNIT":        "cn-shenzhen",
+		"DATA_AGENT_CUSTOM_AGENT_ID": "explicit-agent",
+		"DATA_AGENT_ENDPOINT":        "cwd.example",
+	} {
+		if got := os.Getenv(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	if got, set := os.LookupEnv("DOTENV_UNSAFE_FILES_ALLOW"); !set || got != "" {
+		t.Fatal("dotenv changed the process-only permission exception")
+	}
+}
+
+func TestLoadDotEnvFillsEmptyEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ACL-unverified file secrets are blocked on Windows")
+	}
+	for _, absent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent=%t", absent), func(t *testing.T) {
+			dir := setupDotEnvTest(t)
+			values := map[string]string{
+				"ALIBABA_CLOUD_ACCESS_KEY_ID":     "synthetic-dotenv-ak",
+				"ALIBABA_CLOUD_ACCESS_KEY_SECRET": "synthetic-dotenv-sk",
+				"ALIBABA_CLOUD_SECURITY_TOKEN":    "synthetic-dotenv-security-token",
+				"DATA_AGENT_REGION":               "cn-shanghai",
+				"DATA_AGENT_WORKSPACE_ID":         "synthetic-dotenv-workspace",
+				"DATA_AGENT_LOG_FILE":             filepath.Join(dir, "synthetic.log"),
+			}
+			var body strings.Builder
+			for key, value := range values {
+				t.Setenv(key, "")
+				if absent {
+					if err := os.Unsetenv(key); err != nil {
+						t.Fatal(err)
+					}
+				}
+				fmt.Fprintf(&body, "%s=%s\n", key, value)
+			}
+			path := filepath.Join(dir, "explicit.env")
+			if err := os.WriteFile(path, []byte(body.String()), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DATA_AGENT_ENV_FILE", path)
+			if err := LoadDotEnv(); err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range values {
+				if got := os.Getenv(key); got != want {
+					t.Errorf("%s was not filled from dotenv", key)
+				}
+			}
+			cfg, _, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Region != values["DATA_AGENT_REGION"] || cfg.WorkspaceID != values["DATA_AGENT_WORKSPACE_ID"] || cfg.Log.File != values["DATA_AGENT_LOG_FILE"] {
+				t.Error("dotenv values were not applied to normal configuration")
+			}
+			for key := range values {
+				t.Setenv(key, "synthetic-process-value")
+			}
+			if err := LoadDotEnv(); err != nil {
+				t.Fatal(err)
+			}
+			for key := range values {
+				if os.Getenv(key) != "synthetic-process-value" {
+					t.Errorf("%s nonempty process value was overwritten", key)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadDotEnvPreservesExplicitEmptyPrefix(t *testing.T) {
+	for _, source := range []string{"process", "explicit file", "CWD file"} {
+		t.Run(source, func(t *testing.T) {
+			dir := setupDotEnvTest(t)
+			explicitBody, fallbackBody := "IDENTITY_SESSION_NAME_PREFIX=explicit-prefix\n", "IDENTITY_SESSION_NAME_PREFIX=cwd-prefix\n"
+			switch source {
+			case "process":
+				t.Setenv("IDENTITY_SESSION_NAME_PREFIX", "")
+			case "explicit file":
+				explicitBody = "IDENTITY_SESSION_NAME_PREFIX=\"\"\n"
+			case "CWD file":
+				explicitBody = "# no prefix here\n"
+				fallbackBody = "IDENTITY_SESSION_NAME_PREFIX=\"\"\n"
+			}
+			explicit := filepath.Join(dir, "explicit.env")
+			for path, body := range map[string]string{explicit: explicitBody, filepath.Join(dir, ".env"): fallbackBody} {
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("DATA_AGENT_ENV_FILE", explicit)
+			if err := LoadDotEnv(); err != nil {
+				t.Fatal(err)
+			}
+			if got, set := os.LookupEnv("IDENTITY_SESSION_NAME_PREFIX"); !set || got != "" {
+				t.Fatal("explicit empty prefix was not preserved")
+			}
+			cfg, _, err := Load()
+			if err != nil || cfg.Identity.Prefix() != "" {
+				t.Fatalf("explicit empty prefix was not applied: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadLegacyConfigAfterDotEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ACL-unverified file secrets are blocked on Windows")
+	}
+	for _, format := range []string{"yaml", "json"} {
+		for _, override := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/override=%t", format, override), func(t *testing.T) {
+				dir := setupDotEnvTest(t)
+				body := "region: cn-shenzhen\nworkspace_id: synthetic-config-workspace\naily:\n  enabled: true\n  shared_secret: synthetic-legacy-token\n  default: {role_arn: synthetic-default-role}\n  groups:\n    analysts: {role_arn: synthetic-group-role, users: [member]}\n"
+				if format == "json" {
+					body = `{"region":"cn-shenzhen","workspace_id":"synthetic-config-workspace","aily":{"enabled":true,"shared_secret":"synthetic-legacy-token","default":{"role_arn":"synthetic-default-role"},"groups":{"analysts":{"role_arn":"synthetic-group-role","users":["member"]}}}}`
+				}
+				path := filepath.Join(dir, "config."+format)
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				explicit := filepath.Join(dir, "explicit.env")
+				if err := os.WriteFile(explicit, []byte("ALIBABA_CLOUD_ACCESS_KEY_ID=synthetic-upgrade-ak\nALIBABA_CLOUD_ACCESS_KEY_SECRET=synthetic-upgrade-sk\nALIBABA_CLOUD_SECURITY_TOKEN=synthetic-upgrade-security-token\nDATA_AGENT_REGION=cn-shanghai\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				fallback := "DATA_AGENT_WORKSPACE_ID=synthetic-cwd-workspace\n"
+				wantToken := "synthetic-legacy-token"
+				if override {
+					fallback += "AILY_SHARED_SECRET=synthetic-dotenv-token\n"
+					wantToken = "synthetic-dotenv-token"
+				}
+				if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(fallback), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("DATA_AGENT_CONFIG", path)
+				t.Setenv("DATA_AGENT_ENV_FILE", explicit)
+				t.Setenv("MCP_TRANSPORT", "streamable-http")
+				if err := LoadDotEnv(); err != nil {
+					t.Fatal(err)
+				}
+				cfg, from, err := Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if from != path || cfg.Region != "cn-shanghai" || cfg.WorkspaceID != "synthetic-cwd-workspace" {
+					t.Error("legacy config did not retain ordered dotenv precedence")
+				}
+				if !cfg.Identity.Enabled || !cfg.Identity.RequireIdentity || cfg.Identity.Namespace != "default" || cfg.Identity.AuthToken != wantToken || cfg.Identity.MultiAgent() || cfg.LegacyIdentity != nil {
+					t.Error("legacy aily/shared_secret normalization changed after dotenv")
+				}
+				if cfg.Identity.Default == nil || cfg.Identity.Default.RoleArn != "synthetic-default-role" || cfg.Identity.Prefix() != "aily" || cfg.Identity.Headers.Token != "x-aily-token" {
+					t.Error("legacy identity defaults changed after dotenv")
+				}
+				name, group, err := cfg.ResolveGroup(IdentityClaims{AuthMode: "headers", UserID: "member"})
+				if err != nil || name != "analysts" || group.RoleArn != "synthetic-group-role" {
+					t.Fatalf("legacy group mapping changed after dotenv: %v", err)
+				}
+			})
+		}
 	}
 }
 

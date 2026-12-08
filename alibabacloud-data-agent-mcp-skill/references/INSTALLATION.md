@@ -125,7 +125,7 @@ identity:
 <a id="option-1-streamable-http-recommended"></a>
 ## 4. 启动服务并注册客户端
 
-对支持环境覆盖的字段，配置加载顺序为进程环境 > `.env` > YAML/JSON > 默认值。未显式指定时，配置依次查找 `./config.yaml`、`~/.data-agent/config.yaml`、`~/.data-agent/config.json`；`.env` 只查当前目录。建议明确路径，不依赖客户端或服务管理器的工作目录：
+对支持环境覆盖的字段，配置加载顺序为非空进程环境 > 指定环境文件 > 当前目录 `.env` > YAML/JSON > 默认值。指定环境文件缺失时仍尝试当前目录 `.env`；环境文件可补齐空变量，但显式空 `IDENTITY_SESSION_NAME_PREFIX` 保留，所有文件仍须通过密钥文件检查。未显式指定配置时，依次查找 `./config.yaml`、`~/.data-agent/config.yaml`、`~/.data-agent/config.json`。建议明确路径，并避免工作目录遗留无关 `.env`：
 
 ```bash
 export DATA_AGENT_CONFIG=/opt/data-agent/config.yaml

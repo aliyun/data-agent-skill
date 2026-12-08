@@ -258,10 +258,10 @@ func installationWrite(t *testing.T, path, text string) {
 
 func startInstallationProcess(t *testing.T, f *installationFixture, kind, example string, legacy bool) *installationProcess {
 	t.Helper()
-	return startInstallationProcessIn(t, f, kind, example, legacy, t.TempDir())
+	return startInstallationProcessIn(t, f, kind, example, legacy, t.TempDir(), "environment")
 }
 
-func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, example string, legacy bool, dir string) *installationProcess {
+func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, example string, legacy bool, dir, source string) *installationProcess {
 	t.Helper()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -279,7 +279,6 @@ func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, exam
 	if kind == "stdio" {
 		env = "# Local SDK credentials are supplied by the isolated process environment.\n"
 	}
-	installationWrite(t, filepath.Join(dir, "installation.env"), env)
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -294,13 +293,55 @@ func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, exam
 	p.cmd = cmd
 	cmd.Dir = dir
 	cmd.WaitDelay = 2 * time.Second
+	// Do not inherit secrets or the empty audit prefix forbidden in multi-agent mode.
 	cmd.Env = []string{
 		"HOME=" + dir, "TMPDIR=" + dir,
 		"MCP_INSTALLATION_E2E_HELPER=1", "MCP_INSTALLATION_E2E_CA=" + filepath.Join(dir, "fixture-ca.pem"), "MCP_INSTALLATION_E2E_ENDPOINT=" + endpoint,
 		"MCP_TRANSPORT=" + kind, "DATA_AGENT_CONFIG=" + filepath.Join(dir, "installation.yaml"), "DATA_AGENT_ENV_FILE=" + filepath.Join(dir, "installation.env"),
 		"DATA_AGENT_SESSIONS_DIR=" + filepath.Join(dir, "sessions"), "DATA_AGENT_LOG=1", "DATA_AGENT_LOG_FILE=" + filepath.Join(dir, "server.log"), "DATA_AGENT_LOG_REQUESTS=basic",
-		"ALIBABA_CLOUD_ACCESS_KEY_ID=" + installationBaseAK, "ALIBABA_CLOUD_ACCESS_KEY_SECRET=" + installationBaseSK, "ALIBABA_CLOUD_SECURITY_TOKEN=" + installationBaseSTS,
+		"ALIBABA_CLOUD_ECS_METADATA_DISABLED=true", "ALIBABA_CLOUD_ECS_METADATA=", "ALIBABA_CLOUD_CREDENTIALS_URI=",
+		"ALIBABA_CLOUD_ROLE_ARN=", "ALIBABA_CLOUD_OIDC_PROVIDER_ARN=", "ALIBABA_CLOUD_OIDC_TOKEN_FILE=",
+		"ALIBABA_CLOUD_CONFIG_FILE=", "ALIBABA_CLOUD_PROFILE=", "ALIBABA_CLOUD_CREDENTIALS_FILE=" + filepath.Join(dir, "missing-credentials"),
 	}
+	baseEnv := "ALIBABA_CLOUD_ACCESS_KEY_ID=" + installationBaseAK + "\nALIBABA_CLOUD_ACCESS_KEY_SECRET=" + installationBaseSK + "\nALIBABA_CLOUD_SECURITY_TOKEN=" + installationBaseSTS + "\n"
+	cliDisabled := "true"
+	switch source {
+	case "environment":
+		cmd.Env = append(cmd.Env, "ALIBABA_CLOUD_ACCESS_KEY_ID="+installationBaseAK, "ALIBABA_CLOUD_ACCESS_KEY_SECRET="+installationBaseSK, "ALIBABA_CLOUD_SECURITY_TOKEN="+installationBaseSTS)
+	case "missing-explicit-env":
+		installationWrite(t, filepath.Join(dir, ".env"), env+baseEnv)
+	case "split-dotenv-empty-env":
+		installationWrite(t, filepath.Join(dir, ".env"), baseEnv)
+		cmd.Env = append(cmd.Env, "ALIBABA_CLOUD_ACCESS_KEY_ID=", "ALIBABA_CLOUD_ACCESS_KEY_SECRET=", "ALIBABA_CLOUD_SECURITY_TOKEN=")
+	case "cli-current-sts", "cli-default-sts":
+		cliDisabled = "false"
+		profileName := "installation"
+		if source == "cli-default-sts" {
+			profileName = "default"
+		}
+		configuration := map[string]any{"profiles": []map[string]string{{
+			"name": profileName, "mode": "StsToken", "access_key_id": installationBaseAK,
+			"access_key_secret": installationBaseSK, "sts_token": installationBaseSTS,
+		}}}
+		if source == "cli-current-sts" {
+			configuration["current"] = profileName
+		}
+		data, err := json.Marshal(configuration)
+		if err != nil {
+			t.Fatal("cannot encode synthetic CLI profile")
+		}
+		cliDir := filepath.Join(dir, ".aliyun")
+		if err := os.Mkdir(cliDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		installationWrite(t, filepath.Join(cliDir, "config.json"), string(data))
+	default:
+		t.Fatal("unknown installation credential source")
+	}
+	if source != "missing-explicit-env" {
+		installationWrite(t, filepath.Join(dir, "installation.env"), env)
+	}
+	cmd.Env = append(cmd.Env, "ALIBABA_CLOUD_CLI_PROFILE_DISABLED="+cliDisabled)
 	cmd.Stderr = &p.stderr
 	if kind == "stdio" {
 		p.stdin, err = cmd.StdinPipe()
@@ -866,6 +907,76 @@ func TestInstallationE2E(t *testing.T) {
 	})
 }
 
+func TestInstallationE2ECredentialSources(t *testing.T) {
+	multi, legacy := installationExamples(t)
+	identityAt := strings.Index(multi, "identity:\n")
+	if identityAt < 0 {
+		t.Fatal("missing root business configuration")
+	}
+	legacy = multi[:identityAt] + legacy
+	for _, source := range []string{"missing-explicit-env", "split-dotenv-empty-env", "cli-current-sts", "cli-default-sts"} {
+		t.Run(source, func(t *testing.T) {
+			for _, configuration := range []struct {
+				name, example string
+				legacy        bool
+			}{
+				{"legacy-single-agent", legacy, true},
+				{"multi-agent", multi, false},
+			} {
+				t.Run(configuration.name, func(t *testing.T) {
+					f := newInstallationFixture(t, false)
+					p := startInstallationProcessIn(t, f, "streamable-http", configuration.example, configuration.legacy, t.TempDir(), source)
+					namespace, user, version := "production", "same-user", 3
+					callers := []struct {
+						name, upstream, prefix string
+						headers                http.Header
+					}{
+						{"sales-header", "aily_sales", "sales", http.Header{"X-Aily-Token": {installationSalesToken}, "X-Aily-User": {user}}},
+						{"portal-bearer", "portal_finance", "finance", http.Header{"Authorization": {"Bearer " + installationPortalToken}, "X-Portal-User": {user}}},
+					}
+					if configuration.legacy {
+						namespace, user, version = "default", "legacy-user", 2
+						callers = callers[:1]
+						callers[0].name, callers[0].upstream, callers[0].prefix = "legacy-header", "", "aily"
+						callers[0].headers = http.Header{"X-Aily-Token": {installationLegacyToken}, "X-Aily-User": {user}}
+					}
+					installationPreflight(t, p, f, callers[0].headers, !configuration.legacy)
+					var previousID string
+					for _, caller := range callers {
+						if !t.Run(caller.name, func(t *testing.T) {
+							before := len(f.snapshot())
+							protocol := installationConnect(t, p, caller.headers)
+							if len(f.snapshot()) != before {
+								t.Fatal("initialize/tools-list invoked upstream")
+							}
+							installationReadOnly(t, p, protocol)
+							records := f.snapshot()[before:]
+							if len(records) != 2 || records[0].Action != "AssumeRole" || records[1].Action != "ListDataAgentWorkspace" {
+								t.Fatal("credential source did not exercise the SDK role/read-only chain")
+							}
+							if records[0].Params.Get("RoleArn") != installationRole || records[0].Params.Get("RoleSessionName") != caller.prefix+"-"+user || records[0].Params.Get("AccessKeyId") != installationBaseAK || records[0].Params.Get("SecurityToken") != installationBaseSTS {
+								t.Fatal("SDK AssumeRole lost synthetic base AK/STS or the configured audit name")
+							}
+							id := installationBusiness(t, p, f, protocol, false)
+							installationHistory(t, p, protocol, installationPrincipal(namespace, caller.upstream, "headers", user), version, []string{id})
+							if previousID != "" {
+								before = len(f.snapshot())
+								installationCall(t, p, protocol, "data_agent_result", map[string]any{"session_id": previousID}, true)
+								if len(f.snapshot()) != before {
+									t.Fatal("cross-agent result lookup invoked upstream")
+								}
+							}
+							previousID = id
+						}) {
+							return
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestInstallationE2ELegacyJWTAndHistory(t *testing.T) {
 	multi, legacy := installationExamples(t)
 	identityAt := strings.Index(multi, "identity:\n")
@@ -889,7 +1000,7 @@ func TestInstallationE2ELegacyJWTAndHistory(t *testing.T) {
 						configuration = strings.Replace(configuration, "identity:\n", "aily:\n", 1)
 						configuration = strings.Replace(configuration, "  auth_token:", "  shared_secret:", 1)
 					}
-					p := startInstallationProcessIn(t, f, kind, configuration, true, dir)
+					p := startInstallationProcessIn(t, f, kind, configuration, true, dir, "environment")
 					p.secrets = append(p.secrets, signed)
 					plain := http.Header{"X-Aily-Token": {installationLegacyToken}, "X-Aily-User": {"legacy-user"}}
 					path, method, body := "/mcp", "POST", installationInitialize
