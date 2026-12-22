@@ -62,7 +62,10 @@ func makeAgentPrincipal(namespace, upstreamAgentID, mode string, c *Claims) (*Pr
 		}
 		*field = value
 	}
-	if !config.ValidNamespace(namespace) || (mode != "jwt" && mode != "headers") {
+	if !config.ValidNamespace(namespace) || (mode != "jwt" && mode != "headers" && mode != "tag_jwt") {
+		return nil, errAuthentication
+	}
+	if mode == "tag_jwt" && (upstreamAgentID == "" || c.UserID == "" || c.TenantID == "" || c.AgentID == "") {
 		return nil, errAuthentication
 	}
 	if mode == "headers" && (c.TenantID != "" || c.AgentID != "") {

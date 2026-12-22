@@ -27,6 +27,8 @@ type IdentityAgent struct {
 
 type AgentJWT struct {
 	JWT            `yaml:",inline"`
+	Provider       string             `yaml:"provider"`
+	Tag            *TAGJWTConfig      `yaml:"tag"`
 	SecretEnv      string             `yaml:"secret_env"`
 	TokenFormat    string             `yaml:"token_format"`
 	RequiredClaims *JWTRequiredClaims `yaml:"required_claims"`
@@ -98,8 +100,21 @@ func (i *Identity) applyAgentDefaults() {
 		if agent.TokenFormat == "" {
 			agent.TokenFormat = "raw"
 		}
+		if agent.JWT.Provider == "" {
+			agent.JWT.Provider = JWTProviderHS256
+		}
 		if agent.JWT.TokenFormat == "" {
 			agent.JWT.TokenFormat = "raw"
+		}
+		if agent.JWT.Provider == JWTProviderFeishuTAG && agent.JWT.Header == "" {
+			agent.JWT.Header = TAGIdentityHeader
+		}
+		if agent.JWT.Tag != nil {
+			tag := *agent.JWT.Tag
+			if tag.AllowedSubjects != nil {
+				tag.AllowedSubjects = append([]string{}, tag.AllowedSubjects...)
+			}
+			agent.JWT.Tag = &tag
 		}
 		if agent.SessionNameClaim == "" {
 			agent.SessionNameClaim = "user_id"
@@ -160,6 +175,9 @@ func (i *Identity) resolveAgentEnvironment() error {
 }
 
 func (a IdentityAgent) validateSources() error {
+	if a.JWT.provider() == JWTProviderFeishuTAG && (a.JWT.Secret != "" || a.JWT.SecretEnv != "" || a.JWT.Secrets != nil || a.JWT.RequiredClaims != nil) {
+		return errors.New("identity.agents Feishu TAG must not contain HMAC keys or required_claims")
+	}
 	if a.AuthTokenEnv != "" {
 		if !validAgentEnvironment(a.AuthTokenEnv, "_TOKEN") {
 			return errors.New("identity.agents.auth_token_env requires an uppercase environment variable name ending in _TOKEN")
@@ -245,10 +263,13 @@ func (a IdentityAgent) validate() error {
 	if a.Headers.Token == "" {
 		return errors.New("identity.agents.headers.token is required")
 	}
+	if err := a.validateJWTProvider(); err != nil {
+		return err
+	}
 	if !a.JWT.Enabled && a.Headers.User == "" && a.Headers.Email == "" {
 		return errors.New("identity.agents requires a user or email header when JWT is disabled")
 	}
-	if a.JWT.Enabled && (a.JWT.Header == "" || len(a.JWT.AllSecrets()) == 0) {
+	if a.JWT.provider() == JWTProviderHS256 && a.JWT.Enabled && (a.JWT.Header == "" || len(a.JWT.AllSecrets()) == 0) {
 		return errors.New("identity.agents.jwt.enabled requires a header and signing keys")
 	}
 	if a.JWT.Secret != "" && strings.TrimSpace(a.JWT.Secret) == "" {

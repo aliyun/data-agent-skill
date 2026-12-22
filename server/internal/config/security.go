@@ -83,8 +83,13 @@ func (i *Identity) UnmarshalYAML(node *yaml.Node) error {
 		if err := checkAgentIdentityYAML(node); err != nil {
 			return err
 		}
-	} else if len(fields["default_role"]) != 0 {
-		return errors.New("identity.default_role requires identity.agents")
+	} else {
+		if len(fields["default_role"]) != 0 {
+			return errors.New("identity.default_role requires identity.agents")
+		}
+		if err := checkLegacyJWTYAML(node); err != nil {
+			return err
+		}
 	}
 	if err := integerFields(node, "max_tenants"); err != nil {
 		return err

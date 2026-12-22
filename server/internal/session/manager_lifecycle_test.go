@@ -689,6 +689,32 @@ func TestManagerWatchSessionSerializesWithRevive(t *testing.T) {
 	}
 }
 
+func TestManagerWatchResumeOnlyRequiresTrackedSession(t *testing.T) {
+	calls := 0
+	m := newLifecycleManager(t, func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Query().Get("Action") != "DescribeDataAgentSession" || req.URL.Query().Get("WorkspaceId") != "owned-workspace" {
+			t.Errorf("unexpected resume request: %v", req.URL.Query())
+		}
+		return managerResponse(http.StatusOK, `{"Data":{"SessionStatus":"IDLE"}}`)
+	})
+	ctx := context.Background()
+	opts := WatchOpts{SessionID: "untracked", ResumeOnly: true}
+	if snap, err := m.WatchSession(ctx, opts); snap != nil || !errors.Is(err, ErrSessionUnavailable) || calls != 0 {
+		t.Fatalf("untracked session must not reach upstream: snapshot=%+v err=%v calls=%d", snap, err, calls)
+	}
+
+	state := &State{SessionID: "owned", AgentID: "owned-agent", WorkspaceID: "owned-workspace", Status: StatusCompleted, Checkpoint: 9}
+	if err := state.persist(m.store); err != nil {
+		t.Fatal(err)
+	}
+	opts.SessionID, opts.WorkspaceID, opts.AgentID = "owned", "caller-workspace", "caller-agent"
+	snap, err := m.WatchSession(ctx, opts)
+	if err != nil || snap == nil || snap.Checkpoint != 9 || snap.AgentID != "owned-agent" || snap.WorkspaceID != "owned-workspace" || calls != 1 {
+		t.Fatalf("owned resume lost its binding or history: snapshot=%+v err=%v calls=%d", snap, err, calls)
+	}
+}
+
 func TestManagerWatchAndRestorePreservePendingWaitingOnIdle(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restore=%t", restore), func(t *testing.T) {

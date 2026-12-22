@@ -25,9 +25,9 @@ CLI commands load `.env` and process environment variables through `DataAgentCon
 | `DATA_AGENT_CREDENTIALS_ENV` / `DATA_AGENT_CREDENTIALS_PROFILE` | Credentials-file environment / profile selectors (default `default`) |
 | `DATA_AGENT_CUSTOM_HEADERS` | JSON object of operator-provided authentication Headers; takes precedence over API Key and SDK channels |
 | `DATA_AGENT_ACTION_ENDPOINTS` | JSON object of Action → full URL mappings; required for custom Headers, overrides main-client API Key routing per action |
-| `DATA_AGENT_DEBUG_API` | Verbose API request/response logging with credential values redacted |
+| `DATA_AGENT_DEBUG_API` | Print transport metadata only; never log URLs, headers, or request/response payloads |
 
-Authentication selection and current custom-header SSE / credentials-file table-discovery limitations are documented in [CREDENTIALS.md](CREDENTIALS.md). These settings are not MCP ingress profiles and do not have dedicated authentication CLI flags.
+Authentication selection and current custom-header SSE / credentials-file table-discovery limitations are documented in [CREDENTIALS.md](CREDENTIALS.md). These settings are not MCP ingress profiles and do not have dedicated authentication CLI flags. Direct API Key/custom-header, SSE, and signed file requests reject redirects. AK/STS OpenAPI transport is managed by the Alibaba Cloud SDK: configure trusted, non-redirecting endpoints and do not enable the SDK's raw `DEBUG=sdk` output in production.
 
 > **⚠️ Important**: The `ls` command only shows databases that have been **imported into Data Agent Data Center**. If you can't find the database you need, it means the database has not been imported from DMS yet.
 
@@ -90,7 +90,7 @@ Required unless `--custom-agent-id` (or `DATA_AGENT_CUSTOM_AGENT_ID`) is set.
 |------|------|
 | `--session-mode` | `auto` (default) / `lite` / `pro` / `ultra` |
 | `--plan-mode` | `force` (default, always generate execution plan) / `disable` (skip planning) |
-| `--output` | `summary` (default) / `detail` / `raw` |
+| `--output` | `summary` (default) / `detail` / `raw`; raw event previews require `--no-async-run` and are not saved to progress logs |
 | `--enable-search` | Enable search capability (default `false`) |
 | `--workspace-id` | Workspace ID to bind the session to a specific workspace |
 | `--custom-agent-id` | Custom Agent ID to use for the analysis session; when set (flag or `DATA_AGENT_CUSTOM_AGENT_ID`), the data source parameters above are not required |
@@ -114,12 +114,12 @@ Uploads a local file (or takes an existing Data Center file via `--file-id`) and
 | `FILE` / `--file-id` | **Required (mutually exclusive)**, local file path to upload (`.csv` / `.xlsx` / `.xls`) or an existing Data Center file ID |
 | `--session-mode` | `auto` (default) / `lite` / `pro` / `ultra` |
 | `--plan-mode` | `force` (default, always generate execution plan) / `disable` (skip planning) |
-| `--output` | `summary` (default) / `detail` / `raw` |
+| `--output` | `summary` (default) / `detail` / `raw`; raw event previews require `--no-async-run` and are not saved to progress logs |
 | `--enable-search` | Enable search capability (default `false`) |
 | `--workspace-id` | Workspace ID to bind the session to a specific workspace |
 | `--custom-agent-id` | Custom Agent ID to use for the analysis session |
 | `-q` / `--query` | Custom query question (runs preset analysis questions if not specified) |
-| `--list-generated-files` | List agent-generated reports/charts after analysis |
+| `--list-generated-files` | List generated file metadata without signed URLs; use `reports` to download |
 
 ---
 
@@ -300,7 +300,7 @@ Connect to an existing session to continue conversation, confirm plans, or check
 | `-q` / `--query` | Send single query |
 | `--from-start` | Replay session history from beginning (equivalent to --checkpoint 0) |
 | `--checkpoint` | Specify exact checkpoint to resume from (e.g., `--checkpoint 219`), used for precise recovery after network interruption |
-| `--output` | `summary` (default) / `detail` / `raw` |
+| `--output` | `summary` (default) / `detail` / `raw`; raw event previews require `--no-async-run` and are not saved to progress logs |
 | `--workspace-id` | Workspace ID override, for sessions bound to a specific workspace |
 
 ---

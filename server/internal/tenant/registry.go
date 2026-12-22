@@ -129,6 +129,7 @@ type Registry struct {
 	newProviderFn func(string, string) (credential.Credential, error)
 	restoreFn     func(context.Context, *session.Manager)
 	configErr     error
+	tagVerifiers  map[string]*tagVerifier
 }
 
 func NewRegistry(baseCtx context.Context, cfg config.Config, base credential.Credential) *Registry {
@@ -160,6 +161,15 @@ func NewRegistry(baseCtx context.Context, cfg config.Config, base credential.Cre
 	r := &Registry{baseCtx: ctx, cancel: cancel, cfg: cfg, base: base, tenants: map[string]*Tenant{}, inflight: map[string]*initialization{}, initLimit: maxInitializations, initTimeout: initializationTimeout, restores: make(chan struct{}, maxRestores)}
 	if cfg.Identity.MultiAgent() {
 		r.configErr = cfg.ValidateTransport("")
+		if r.configErr == nil {
+			r.tagVerifiers = make(map[string]*tagVerifier)
+			refreshSlots := make(chan struct{}, 4)
+			for id, agent := range cfg.Identity.Agents {
+				if agent.JWT.Provider == config.JWTProviderFeishuTAG {
+					r.tagVerifiers[id] = newTAGVerifier(ctx, *agent.JWT.Tag, refreshSlots)
+				}
+			}
+		}
 	}
 	r.newProviderFn = r.newRoleProvider
 	r.restoreFn = func(ctx context.Context, m *session.Manager) { m.RestoreSessions(ctx) }
@@ -331,10 +341,13 @@ func (r *Registry) logContextValue(value string) string {
 }
 
 func sameAuthorization(t *Tenant, a *verifiedIdentity) bool {
-	return t.Group == a.group && t.RoleArn == a.mapped.RoleArn && t.roleSessionName == a.roleSessionName && t.Defaults.WorkspaceID == a.mapped.WorkspaceID && t.Defaults.CustomAgentID == a.mapped.CustomAgentID && t.Defaults.Mode == a.mapped.Mode
+	// TAG audit metadata can change; cached STS attribution stays at tenant creation.
+	sameAudit := t.roleSessionName == a.roleSessionName || a.principal.AuthMode == "tag_jwt"
+	return t.Group == a.group && t.RoleArn == a.mapped.RoleArn && sameAudit && t.Defaults.WorkspaceID == a.mapped.WorkspaceID && t.Defaults.CustomAgentID == a.mapped.CustomAgentID && t.Defaults.Mode == a.mapped.Mode
 }
 func samePending(a, b *verifiedIdentity) bool {
-	return a.group == b.group && a.roleSessionName == b.roleSessionName && a.mapped.RoleArn == b.mapped.RoleArn && a.mapped.WorkspaceID == b.mapped.WorkspaceID && a.mapped.CustomAgentID == b.mapped.CustomAgentID && a.mapped.Mode == b.mapped.Mode
+	sameAudit := a.roleSessionName == b.roleSessionName || a.principal.AuthMode == "tag_jwt" && b.principal.AuthMode == "tag_jwt"
+	return a.group == b.group && sameAudit && a.mapped.RoleArn == b.mapped.RoleArn && a.mapped.WorkspaceID == b.mapped.WorkspaceID && a.mapped.CustomAgentID == b.mapped.CustomAgentID && a.mapped.Mode == b.mapped.Mode
 }
 
 func (r *Registry) tenant(ctx context.Context, a *verifiedIdentity) (*Tenant, error) {
@@ -555,6 +568,9 @@ func (r *Registry) Close() error {
 		r.cancel()
 		tenants := r.tenants
 		r.mu.Unlock()
+		for _, verifier := range r.tagVerifiers {
+			verifier.Close()
+		}
 		// Cancel manager work immediately, including operations created before
 		// that tenant reached the restoration queue. Manager.Close joins its
 		// operations/restoration/watchers before releasing its own root.

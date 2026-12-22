@@ -4,9 +4,9 @@ import os
 import sys
 import json
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional
+from cli.log_handler import ensure_private_dir, open_private_file, session_path
 from cli.worker_lock import write_worker_pid, check_worker_lock
 from data_agent import (
     DataAgentConfig,
@@ -231,26 +231,21 @@ def setup_async_worker(
         additional_env_vars: Additional environment variables to set
     """
     session_id = session.session_id
-    session_dir = Path(f"sessions/{session_id}")
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = ensure_private_dir(session_path(session_id))
 
     # Check for existing worker
     existing_pid = check_worker_lock(session_dir)
     if existing_pid:
         print(f"⚠️  A worker process (PID {existing_pid}) is already running for session {session_id}.", file=sys.stderr)
         print(f"   Check progress: cat sessions/{session_id}/progress.log", file=sys.stderr)
-        print(f"   Current status: {(session_dir / 'status.txt').read_text().strip() if (session_dir / 'status.txt').exists() else 'unknown'}", file=sys.stderr)
         sys.exit(1)
 
-    # Save input.json
-    input_data = vars(args).copy()
-    input_data.pop("func", None)
-    with open(session_dir / "input.json", "w", encoding="utf-8") as f:
-        json.dump(input_data, f, ensure_ascii=False, indent=2)
-
-    # Write status.txt
-    with open(session_dir / "status.txt", "w", encoding="utf-8") as f:
+    # The worker consumes argv and session state, not a second copy in input.json.
+    with open_private_file(session_dir / "status.txt", "w") as f:
         f.write("running")
+
+    if getattr(args, "output", None) == "raw":
+        print("Background workers use summary output. Use --no-async-run to view raw SSE in the foreground.", file=sys.stderr)
 
     # Construct worker command
     cmd = [sys.executable] + [arg for arg in sys.argv if arg != "--async-run"]
@@ -306,20 +301,20 @@ def handle_worker_completion(
     """
     if error or task_failed:
         # Error or server-side task failure
-        detail = str(error) if error else task_failed
-        with open(session_dir / "status.txt", "w", encoding="utf-8") as f:
+        detail = "Worker request failed. Check the session status before retrying." if error else task_failed
+        with open_private_file(session_dir / "status.txt", "w") as f:
             f.write("failed")
-        with open(session_dir / "result.json", "w", encoding="utf-8") as f:
+        with open_private_file(session_dir / "result.json", "w") as f:
             json.dump({"status": "failed", "error": detail}, f, ensure_ascii=False)
     elif need_confirm:
         # Need user confirmation
-        with open(session_dir / "status.txt", "w", encoding="utf-8") as f:
+        with open_private_file(session_dir / "status.txt", "w") as f:
             f.write("waiting_input")
-        with open(session_dir / "result.json", "w", encoding="utf-8") as f:
+        with open_private_file(session_dir / "result.json", "w") as f:
             json.dump({"status": "waiting_input"}, f)
     else:
         # Success
-        with open(session_dir / "status.txt", "w", encoding="utf-8") as f:
+        with open_private_file(session_dir / "status.txt", "w") as f:
             f.write("completed")
-        with open(session_dir / "result.json", "w", encoding="utf-8") as f:
+        with open_private_file(session_dir / "result.json", "w") as f:
             json.dump({"status": "completed"}, f)

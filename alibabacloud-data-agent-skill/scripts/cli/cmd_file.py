@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from cli.worker_utils import is_worker_process, setup_async_worker, build_send_options
+from cli.log_handler import open_private_file, session_path
 from cli.streaming_utils import run_worker_with_handler
 from cli.streaming import _stream_response, _stream_existing_response
 from cli.cmd_send import start_session_with_message
@@ -85,8 +86,8 @@ def _resolve_file_id(args: argparse.Namespace, file_manager: FileManager) -> str
     print(f"Uploading file: {file_path}")
     try:
         file_info = file_manager.upload_file(file_path)
-    except Exception as e:
-        print(f"Upload failed: {e}", file=sys.stderr)
+    except Exception:
+        print("Upload failed. Check the input file and upload permissions.", file=sys.stderr)
         sys.exit(1)
     print("File uploaded successfully!")
     print(f"  File ID : {file_info.file_id}")
@@ -150,7 +151,7 @@ def cmd_file(args: argparse.Namespace) -> None:
         def file_query_executor(message_handler, session, args):
             message_handler.set_send_options(followup_options)
             output_mode = getattr(args, "output", "summary")
-            session_dir = Path(f"sessions/{session.session_id}")
+            session_dir = session_path(session.session_id)
 
             print(f"\n{'=' * 60}")
             print("File Analysis")
@@ -201,58 +202,39 @@ def cmd_file(args: argparse.Namespace) -> None:
     print(f"\n💡 Tip: To continue this session later, use: python3 scripts/data_agent_cli.py attach --session-id {session.session_id}")
 
     output_mode = getattr(args, "output", "summary")
-    session_dir = Path(f"sessions/{session.session_id}")
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = session_path(session.session_id)
 
-    # Initialize structured logging for sync mode
-    from cli.streaming import init_structured_logging, close_structured_logging
-    init_structured_logging(session_dir)
+    print(f"\n{'=' * 60}")
+    print("File Analysis")
+    print("=" * 60)
 
-    try:
-        print(f"\n{'=' * 60}")
-        print("File Analysis")
-        print("=" * 60)
+    _, need_confirm, task_failed = _consume_first_response(
+        client, session, output_mode, session_dir
+    )
+    for query in queries[1:]:
+        if need_confirm or task_failed:
+            break
+        print(f"\nQuery: {query}")
+        print("-" * 50)
+        try:
+            _, need_confirm, task_failed, _ = _stream_response(
+                message_handler, session, query,
+                output_mode=output_mode, output_dir=session_dir,
+            )
+        except Exception:
+            task_failed = "Request failed. Check the session status before retrying."
+            print(task_failed, file=sys.stderr)
 
-        got_content, need_confirm, task_failed = _consume_first_response(
-            client, session, output_mode, session_dir
-        )
-        if need_confirm:
-            with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-                json.dump({"status": "waiting_input"}, f)
-            return
-        if task_failed:
-            with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-                json.dump({"status": "failed", "error": task_failed}, f, ensure_ascii=False)
-            sys.exit(1)
+    if args.list_generated_files and not need_confirm and not task_failed:
+        _print_generated_files(file_manager, session.session_id)
 
-        for query in queries[1:]:
-            print(f"\nQuery: {query}")
-            print("-" * 50)
-            try:
-                got_content, need_confirm, tf, _ = _stream_response(
-                    message_handler, session, query,
-                    output_mode=output_mode, output_dir=session_dir,
-                )
-                task_failed = task_failed or tf
-                if need_confirm:
-                    with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-                        json.dump({"status": "waiting_input"}, f)
-                    return
-                if task_failed:
-                    with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-                        json.dump({"status": "failed", "error": task_failed}, f, ensure_ascii=False)
-                    sys.exit(1)
-            except Exception as e:
-                print(f"Request failed: {e}")
-
-        if args.list_generated_files:
-            _print_generated_files(file_manager, session.session_id)
-    finally:
-        close_structured_logging()
-
-    # Write result status
-    with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-        json.dump({"status": "completed"}, f)
+    result = {"status": "waiting_input" if need_confirm else "completed"}
+    if task_failed:
+        result = {"status": "failed", "error": task_failed}
+    with open_private_file(session_dir / "result.json", "w") as f:
+        json.dump(result, f, ensure_ascii=False)
+    if task_failed:
+        sys.exit(1)
 
 
 def _print_generated_files(file_manager: FileManager, session_id: str) -> None:
@@ -265,9 +247,7 @@ def _print_generated_files(file_manager: FileManager, session_id: str) -> None:
         if generated:
             for f in generated:
                 print(f"  - {f.filename} ({f.file_type}, {f.size} bytes)")
-                if f.download_url:
-                    print(f"    Download: {f.download_url}")
         else:
             print("  No generated files.")
-    except Exception as e:
-        print(f"  Failed to get file list: {e}")
+    except Exception:
+        print("  Failed to get generated file metadata.", file=sys.stderr)

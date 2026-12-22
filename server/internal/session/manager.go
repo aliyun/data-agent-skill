@@ -41,6 +41,9 @@ type WatchOpts struct {
 	WorkspaceID string
 	Mode        string
 	AutoConfirm bool
+	// ResumeOnly permits resuming sessions already tracked by this manager,
+	// but not adopting sessions merely visible to its cloud credentials.
+	ResumeOnly bool
 }
 
 // Manager tracks all active session watchers. It provides the high-level
@@ -436,10 +439,6 @@ func (m *Manager) WatchSession(ctx context.Context, opts WatchOpts) (*StateSnaps
 		return nil, ErrSessionUnavailable
 	}
 
-	if opts.WorkspaceID == "" {
-		opts.WorkspaceID = m.client.ResolveWorkspaceID(ctx)
-	}
-
 	m.mu.RLock()
 	if entry, ok := m.watchers[opts.SessionID]; ok {
 		snap := entry.state.Snapshot()
@@ -448,6 +447,16 @@ func (m *Manager) WatchSession(ctx context.Context, opts WatchOpts) (*StateSnaps
 	}
 	m.mu.RUnlock()
 
+	if opts.ResumeOnly {
+		if saved == nil {
+			return nil, ErrSessionUnavailable
+		}
+		// Use the saved binding, not caller-provided metadata, when resuming.
+		opts.WorkspaceID, opts.AgentID = saved.WorkspaceID, saved.AgentID
+	}
+	if opts.WorkspaceID == "" {
+		opts.WorkspaceID = m.client.ResolveWorkspaceID(ctx)
+	}
 	info, err := m.client.DescribeSession(ctx, opts.SessionID, opts.WorkspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("describe session: %w", err)

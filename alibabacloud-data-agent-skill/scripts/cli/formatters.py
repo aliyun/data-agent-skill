@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from cli.log_handler import open_private_file
+
 
 # Categories to skip (mirrors SSEClient._SKIP_DATA_CATEGORIES)
 _SKIP_DATA_CATEGORIES = {"tool_call_choices", "metric_agent_config"}
@@ -430,9 +432,9 @@ def _extract_and_save_images(text: str, output_dir: Path, prefix: str = "conclus
         save_path = img_dir / filename
 
         try:
-            img_dir.mkdir(parents=True, exist_ok=True)
             raw = base64.b64decode(b64_data)
-            save_path.write_bytes(raw)
+            with open_private_file(save_path, "wb") as image:
+                image.write(raw)
             return f"![{alt}]({save_path.resolve()})"
         except Exception:
             return f"![{alt}](save_failed)"

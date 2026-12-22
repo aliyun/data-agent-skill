@@ -101,7 +101,7 @@ Prefer the Alibaba Cloud SDK default credential chain for normal AK/STS analysis
 | `DATA_AGENT_MAX_RETRY` | Max retry attempts | `3` |
 | `DATA_AGENT_POLL_INTERVAL` | Poll interval (seconds) | `2` |
 | `DATA_AGENT_MAX_POLL_COUNT` | Max poll attempts | `60` |
-| `DATA_AGENT_DEBUG_API` | Print API request details | `false` |
+| `DATA_AGENT_DEBUG_API` | Print API action, auth mode, method, and status only | `false` |
 
 All variables can be set in a `.env` file or exported as environment variables. CLI flags (`--workspace-id`, `--custom-agent-id`) override the corresponding environment variable.
 

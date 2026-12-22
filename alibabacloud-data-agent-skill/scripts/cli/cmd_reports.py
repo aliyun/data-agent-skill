@@ -7,7 +7,8 @@ Created: 2026-03-11
 import argparse
 import sys
 from pathlib import Path
-import time
+
+from cli.log_handler import _artifact_name, ensure_private_dir, private_report_target, session_path
 
 from data_agent import (
     DataAgentConfig,
@@ -16,10 +17,18 @@ from data_agent import (
 )
 
 
+def _download_report(file_manager: FileManager, report, report_dir: Path) -> Path:
+    filename = _artifact_name(report.filename or f"{report.file_id}.bin")
+    save_path = report_dir / filename
+    with private_report_target(save_path) as staged_path:
+        file_manager.download_from_url(report.download_url, staged_path)
+    return save_path
+
+
 def cmd_reports(args: argparse.Namespace) -> None:
     """Handle reports subcommand."""
     session_id = args.session_id
-    session_dir = Path(f"sessions/{session_id}")
+    session_dir = session_path(session_id)
     report_dir = session_dir / "reports"
 
     print(f"Fetching generated files for session {session_id}...")
@@ -39,8 +48,8 @@ def cmd_reports(args: argparse.Namespace) -> None:
             files = file_manager.list_files(session_id, file_category=category)
             if files:
                 found_files.extend([(category, rf) for rf in files])
-        except Exception as e:
-            print(f"  Warning: could not list {category}: {e}", file=sys.stderr)
+        except Exception:
+            print(f"  Warning: could not list {category} files.", file=sys.stderr)
             continue
 
     if not found_files:
@@ -48,22 +57,20 @@ def cmd_reports(args: argparse.Namespace) -> None:
         print("Note: Reports are usually generated in pro or ultra modes.")
         return
 
-    report_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(report_dir)
     print(f"Downloading files to {report_dir.resolve()}...\n")
 
     for category, rf in found_files:
         if not rf.download_url:
-            print(f"  [{category}] {rf.filename or rf.file_id}: No download URL available")
+            print(f"  Skipping a {category} file: no download URL")
             continue
 
-        save_path = report_dir / (rf.filename or f"{rf.file_id}.bin")
         try:
-            print(f"  Downloading [{category}] {rf.filename or rf.file_id}...")
-            file_manager.download_from_url(rf.download_url, str(save_path))
-            print(f"  ✅ Saved to {save_path.resolve()}")
+            save_path = _download_report(file_manager, rf, report_dir)
+            print(f"  Saved [{category}] to {save_path.resolve()}")
             total_reports += 1
-        except Exception as e:
-            print(f"  ❌ Failed to download {rf.filename or rf.file_id} ({category}): {e}", file=sys.stderr)
+        except Exception:
+            print(f"  Failed to download a {category} file.", file=sys.stderr)
 
     if total_reports > 0:
         print(f"\nSuccessfully downloaded {total_reports} files.")

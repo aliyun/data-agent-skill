@@ -12,7 +12,6 @@ import functools
 import json
 import os
 import inspect
-import re
 import uuid
 from typing import Optional, Any, Callable, TypeVar
 import requests
@@ -31,61 +30,29 @@ from data_agent.exceptions import (
     AuthenticationError,
     SessionCreationError,
     ConfigurationError,
+    http_failure_message,
+    upstream_identifier,
 )
 
 
 T = TypeVar("T")
 
 
-_SENSITIVE_FIELD_MARKERS = (
-    "api-key",
-    "apikey",
-    "authorization",
-    "accesskey",
-    "access-key",
-    "access_key",
-    "credential",
-    "password",
-    "secret",
-    "token",
-)
-
-
 def _is_debug_api_enabled() -> bool:
-    """Return whether verbose API debug logging is enabled."""
     return os.getenv("DATA_AGENT_DEBUG_API", "").lower() in ("true", "1", "yes")
 
 
-def _is_sensitive_field(key: Any) -> bool:
-    normalized = str(key).replace("_", "-").lower()
-    return any(marker in normalized for marker in _SENSITIVE_FIELD_MARKERS)
-
-
-# Matches credential-bearing query parameters embedded in URL/string values.
-# Signed OSS/STS URLs carry the caller's AccessKeyId, temporary security token
-# and request signature inside the value of a key like ``url``, so key-name
-# redaction alone would leak them into debug logs.
-_CREDENTIAL_IN_VALUE = re.compile(
-    r"(?i)(AccessKeyId|OSSAccessKeyId|AccessKeySecret|SecurityToken|security-token|Signature)=[^&\"'\s]*"
-)
-
-
-def _redact_sensitive_values(value: Any) -> Any:
-    """Return a copy of ``value`` with credentials redacted for debug logs."""
-    if isinstance(value, dict):
-        return {
-            key: "<redacted>" if _is_sensitive_field(key) else _redact_sensitive_values(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_sensitive_values(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_sensitive_values(item) for item in value)
-    if isinstance(value, str):
-        return _CREDENTIAL_IN_VALUE.sub(
-            lambda m: m.group(0)[: m.group(0).index("=") + 1] + "<redacted>", value
-        )
-    return value
+def _safe_http_error(exc: requests.RequestException) -> ApiError:
+    response = exc.response
+    status = response.status_code if response is not None else None
+    request_id = upstream_identifier(response.headers.get("x-acs-request-id")) if response is not None else None
+    if status is None:
+        message = http_failure_message("Data Agent request")
+    elif 300 <= status < 400:
+        message = "Data Agent request: redirect refused."
+    else:
+        message = "Data Agent request failed."
+    return ApiError(message, code="HTTPRequestError", request_id=request_id, http_status=status)
 
 
 def _new_client_token(operation: str) -> str:
@@ -381,11 +348,7 @@ class DataAgentClient:
             resp = tag_client.call_api(api_params, request, runtime)
             return resp.get("body", {}) if isinstance(resp, dict) else {}
         except TeaException as e:
-            raise ApiError(
-                message=str(e),
-                code=getattr(e, "code", "TeaException"),
-                request_id=getattr(e, "data", {}).get("RequestId") if hasattr(e, "data") and isinstance(e.data, dict) else None,
-            )
+            self._handle_tea_exception(e)
 
     def _initialize_client(self) -> None:
         """Initialize the underlying SDK client based on authentication type."""
@@ -421,13 +384,11 @@ class DataAgentClient:
                 sdk_config.credential = self._credential_client
 
                 self._sdk_client = OpenApiClient(sdk_config)
-            except Exception as e:
+            except Exception:
                 raise AuthenticationError(
-                    f"Failed to get credentials: {e}. "
-                    "Please configure credentials via the credentials file "
-                    "(DATA_AGENT_CREDENTIALS_FILE), ~/.aliyun/config.json, "
-                    "environment variables, or instance role."
-                )
+                    "Failed to get credentials. Please configure credentials via the credentials file "
+                    "(DATA_AGENT_CREDENTIALS_FILE), ~/.aliyun/config.json, environment variables, or instance role."
+                ) from None
 
         # Instance attribute to track workspace resolution source
         self._workspace_source: Optional[str] = None
@@ -575,17 +536,11 @@ class DataAgentClient:
         # here (a no-op on already-camelCase input).
         processed = convert_snake_keys_to_camel(processed)
         error_code = processed.get("errorCode")
-        if error_code and error_code != "Success":
+        if (error_code and error_code != "Success") or str(processed.get("success", "")).lower() == "false":
             raise ApiError(
-                processed.get("errorMessage") or str(error_code),
-                code=str(error_code),
-                request_id=processed.get("requestId"),
-            )
-        if str(processed.get("success", "")).lower() == "false":
-            raise ApiError(
-                processed.get("errorMessage") or "Custom-endpoint request failed.",
-                code=str(processed.get("errorCode") or "EndpointRequestFailed"),
-                request_id=processed.get("requestId"),
+                "Custom-endpoint request failed.",
+                code=upstream_identifier(error_code) or "EndpointRequestFailed",
+                request_id=upstream_identifier(processed.get("requestId")),
             )
         return processed
 
@@ -599,10 +554,7 @@ class DataAgentClient:
                 "The injected auth headers are missing, invalid or expired; "
                 "refresh the credentials and retry."
             )
-        error_msg = f"API call failed: {str(e)}"
-        if response is not None:
-            error_msg += f", Status: {status}, Body: {response.text[:500]}"
-        return ApiError(error_msg, code="HTTPRequestError", request_id=None)
+        return _safe_http_error(e)
 
     def _execute_header_request(
         self,
@@ -621,55 +573,29 @@ class DataAgentClient:
         raised on HTTP errors; the default preserves the POP profile behavior.
         """
         if _is_debug_api_enabled():
-            import pprint
-            auth_type_display = {
-                "api_key": "API_KEY",
-                "custom_headers": "CUSTOM_HEADERS",
-            }.get(self._auth_type, "AK/SK")
-            print(f"[DEBUG] API Call: {action}")
-            print(f"[DEBUG] Authentication Type: {auth_type_display}")
-            print(f"[DEBUG] Method: {method}")
-            print(f"[DEBUG] URL: {url}")
-            log_headers = headers
-            if self._auth_type == "custom_headers" and self._config.custom_headers:
-                # Injected header names are deployment facts; their values are
-                # secrets regardless of the name, so redact them unconditionally.
-                log_headers = {
-                    k: ("<redacted>" if k in self._config.custom_headers else v)
-                    for k, v in headers.items()
-                }
-            print(f"[DEBUG] Headers: {pprint.pformat(_redact_sensitive_values(log_headers))}")
-            if body:
-                print(f"[DEBUG] Body: {pprint.pformat(_redact_sensitive_values(body))}")
+            print(f"[DEBUG] Data Agent action={action} auth={self._auth_type} method={method}")
 
+        options = {"headers": headers, "timeout": self._config.timeout, "allow_redirects": False}
         try:
             if method.upper() == "GET":
-                query_params = {'Action': action, 'Version': version}
-                import urllib.parse
-                query_string = urllib.parse.urlencode(query_params)
-                full_url_with_params = f"{url}?{query_string}"
-                response = requests.get(full_url_with_params, headers=headers, timeout=self._config.timeout)
+                response = requests.get(url, params={"Action": action, "Version": version}, **options)
             elif method.upper() == "POST":
-                response = requests.post(url, headers=headers, json=body, timeout=self._config.timeout)
+                response = requests.post(url, json=body, **options)
             else:
-                response = requests.request(method, url, headers=headers, json=body, timeout=self._config.timeout)
-
-            response.raise_for_status()
-            response_data = response.json()
-            processed_response = APIAdapter.process_response(response_data, api_action=action)
+                response = requests.request(method, url, json=body, **options)
 
             if _is_debug_api_enabled():
-                import pprint
-                print(f"[DEBUG] Response for {action}: {pprint.pformat(_redact_sensitive_values(processed_response))}")
-
-            return processed_response
+                print(f"[DEBUG] Data Agent action={action} status={response.status_code}")
+            if 300 <= response.status_code < 400:
+                raise requests.HTTPError(response=response)
+            response.raise_for_status()
+            try:
+                response_data = response.json()
+            except ValueError:
+                raise ApiError("Data Agent returned an invalid JSON response.", code="InvalidResponse") from None
+            return APIAdapter.process_response(response_data, api_action=action)
         except requests.exceptions.RequestException as e:
-            if http_error_mapper is not None:
-                raise http_error_mapper(e) from e
-            error_msg = f"API call failed: {str(e)}"
-            if hasattr(e, 'response') and e.response is not None:
-                error_msg += f", Status: {e.response.status_code}, Body: {e.response.text[:500]}"
-            raise ApiError(error_msg, code="HTTPRequestError", request_id=None)
+            raise (http_error_mapper(e) if http_error_mapper is not None else _safe_http_error(e)) from None
 
     def _call_api_with_ak_sk(
         self,
@@ -706,29 +632,14 @@ class DataAgentClient:
             connect_timeout=30000,
         )
 
-        # Add debug logging if enabled via environment variable
         if _is_debug_api_enabled():
-            import pprint
-            auth_type_display = "API_KEY" if self._auth_type == "api_key" else "AK/SK"
-            print(f"[DEBUG] API Call: {action}")
-            print(f"[DEBUG] Authentication Type: {auth_type_display}")
-            print(f"[DEBUG] Method: {method}")
-            print(f"[DEBUG] Params: {pprint.pformat(_redact_sensitive_values(prepared_params))}")
-            if prepared_body:
-                print(f"[DEBUG] Body: {pprint.pformat(_redact_sensitive_values(prepared_body))}")
+            print(f"[DEBUG] Data Agent action={action} auth={self._auth_type} method={method}")
 
         try:
             response = self._sdk_client.call_api(api_params, request, runtime)
-
-            # Process response to convert keys to camelCase
-            processed_response = APIAdapter.process_response(response.get("body", {}), api_action=action)
-
-            # Add debug logging for response if enabled
             if _is_debug_api_enabled():
-                import pprint
-                print(f"[DEBUG] Response for {action}: {pprint.pformat(_redact_sensitive_values(processed_response))}")
-
-            return processed_response
+                print(f"[DEBUG] Data Agent action={action} status={response.get('statusCode')}")
+            return APIAdapter.process_response(response.get("body", {}), api_action=action)
         except TeaException as e:
             self._handle_tea_exception(e)
 
@@ -742,17 +653,14 @@ class DataAgentClient:
             AuthenticationError: For authentication-related errors.
             ApiError: For other API errors.
         """
-        code = getattr(e, "code", "Unknown")
-        message = getattr(e, "message", str(e))
-        request_id = None
-        if hasattr(e, "data") and isinstance(e.data, dict):
-            request_id = e.data.get("RequestId")
+        code = upstream_identifier(getattr(e, "code", None)) or "Unknown"
+        request_id = upstream_identifier(e.data.get("RequestId")) if isinstance(getattr(e, "data", None), dict) else None
 
         auth_error_codes = ("InvalidAccessKeyId.NotFound", "SignatureDoesNotMatch", "Forbidden")
         if code in auth_error_codes:
-            raise AuthenticationError(message, code=code, request_id=request_id)
+            raise AuthenticationError("Data Agent authentication failed.", code=code, request_id=request_id) from None
 
-        raise ApiError(message, code=code, request_id=request_id)
+        raise ApiError("Data Agent request failed.", code=code, request_id=request_id) from None
 
     def delete_data_agent(self) -> dict:
         """Release the runtime instance belonging to the authenticated caller.
@@ -770,10 +678,9 @@ class DataAgentClient:
         )
         if str(response.get("success", "")).lower() != "true":
             raise ApiError(
-                response.get("errorMessage") or response.get("message")
-                or "DeleteDataAgent did not confirm success.",
-                code=response.get("errorCode") or response.get("code") or "Unknown",
-                request_id=response.get("requestId"),
+                "DeleteDataAgent did not confirm success.",
+                code=upstream_identifier(response.get("errorCode") or response.get("code")) or "Unknown",
+                request_id=upstream_identifier(response.get("requestId")),
             )
         return response
 
@@ -865,7 +772,7 @@ class DataAgentClient:
 
             if not agent_id or not session_id:
                 raise SessionCreationError(
-                    f"Invalid response: missing AgentId or SessionId. Response: {response}"
+                    "Invalid response: missing AgentId or SessionId."
                 )
 
             # Map AgentStatus to SessionStatus.
@@ -1696,7 +1603,7 @@ class DataAgentClient:
         agent_id = data.get("customAgentId") or data.get("CustomAgentId")
         if not agent_id:
             raise ApiError(
-                f"CreateCustomAgent response missing CustomAgentId: {response}",
+                "CreateCustomAgent response missing CustomAgentId.",
                 code="InvalidResponse",
                 request_id=response.get("requestId"),
             )

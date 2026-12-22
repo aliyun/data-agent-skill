@@ -118,10 +118,19 @@ func (r *Registry) authenticateAgent(ctx context.Context) (context.Context, erro
 		if !valid {
 			return nil, errAuthentication
 		}
-		mode = "jwt"
-		claims, err = VerifyJWT(token, agent.JWT.AllSecrets()...)
+		if agent.JWT.Provider == config.JWTProviderFeishuTAG {
+			verifier := r.tagVerifiers[selected]
+			if verifier == nil {
+				return nil, errAuthentication
+			}
+			mode = "tag_jwt"
+			claims, err = verifier.Verify(ctx, token)
+		} else {
+			mode = "jwt"
+			claims, err = VerifyJWT(token, agent.JWT.AllSecrets()...)
+		}
 	} else {
-		if agent.JWT.RequiredClaims != nil {
+		if agent.JWT.Provider == config.JWTProviderFeishuTAG || agent.JWT.RequiredClaims != nil {
 			return nil, errAuthentication
 		}
 		claims = &Claims{}
@@ -133,6 +142,9 @@ func (r *Registry) authenticateAgent(ctx context.Context) (context.Context, erro
 		}
 	}
 	if err != nil {
+		if errors.Is(err, errTAGUnauthorizedSubject) {
+			return nil, errTAGUnauthorizedSubject
+		}
 		return nil, errAuthentication
 	}
 	if required := agent.JWT.RequiredClaims; required != nil && (claims.TenantID != required.TenantID || claims.AgentID != required.AgentID) {

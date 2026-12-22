@@ -18,6 +18,7 @@ from data_agent import (
     DataAgentConfig,
     DataAgentClient,
 )
+from data_agent.exceptions import upstream_identifier
 from data_agent.models import SessionInfo, SessionStatus
 
 
@@ -28,14 +29,11 @@ _IDLE_CONFIRMATIONS = 2
 
 def _print_send_result(resp: dict) -> bool:
     """Print the send response. Returns True on business success."""
-    request_id = resp.get("requestId") or resp.get("RequestId")
+    request_id = upstream_identifier(resp.get("requestId") or resp.get("RequestId"))
     success = str(resp.get("success", resp.get("Success", ""))).lower()
     if success != "true":
-        # AK/SK RPC failures carry errorCode/errorMessage; the API_KEY gateway
-        # (HTTP 200 + error body) carries code/message instead.
-        error_code = resp.get("errorCode") or resp.get("ErrorCode") or resp.get("code")
-        error_message = resp.get("errorMessage") or resp.get("ErrorMessage") or resp.get("message")
-        print(f"  Business failure: {error_code} {error_message}")
+        code = upstream_identifier(resp.get("errorCode") or resp.get("ErrorCode") or resp.get("code"))
+        print(f"  Data Agent did not accept the message ({code or 'Unknown'}).")
         if request_id:
             print(f"  RequestId: {request_id}")
             print("  The request reached the gateway; the failure is business/permission level.")
@@ -217,8 +215,8 @@ def start_session_with_message(
                 custom_agent_stage=custom_agent_stage,
                 work_mode=work_mode,
             )
-        except Exception as e:
-            print(f"Error: Failed to create session: {e}", file=sys.stderr)
+        except Exception:
+            print("Error: Failed to create session. Check credentials and workspace permissions.", file=sys.stderr)
             sys.exit(1)
         session_id, agent_id = pre.session_id, pre.agent_id
         print(f"  Session ID: {session_id}")
@@ -246,13 +244,10 @@ def start_session_with_message(
             **send_options,
         )
     except Exception as e:
-        request_id = getattr(e, "request_id", None)
-        if request_id:
-            print(f"  Server-side error (request_id={request_id}): {e}")
-            print("  The request reached the gateway; the failure is business/permission level.")
+        if getattr(e, "request_id", None):
+            print("Error: The gateway rejected the request. Check workspace permissions and request parameters.", file=sys.stderr)
         else:
-            print(f"  Network-level failure, the request did not reach the gateway: {e}")
-            print("  Check: DNS resolution, network/VPN access to the gateway.")
+            print("Error: Failed to send the request. Check credentials and network access to the gateway.", file=sys.stderr)
         sys.exit(1)
 
     if not _print_send_result(resp):
@@ -262,7 +257,7 @@ def start_session_with_message(
     new_session_id = resp.get("sessionId") or resp_data.get("sessionId")
     new_agent_id = resp.get("agentId") or resp_data.get("agentId")
     if not new_session_id:
-        print(f"Error: SendChatMessage response missing SessionId: {resp}", file=sys.stderr)
+        print("Error: SendChatMessage response missing SessionId.", file=sys.stderr)
         sys.exit(1)
     if new_session_id != session_id:
         session_id = new_session_id

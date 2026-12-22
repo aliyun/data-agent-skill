@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import asyncio
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, List
 
@@ -16,7 +18,19 @@ import aiohttp
 
 from data_agent.client import DataAgentClient, AsyncDataAgentClient
 from data_agent.models import FileInfo
-from data_agent.exceptions import FileUploadError, FileDownloadError
+from data_agent.exceptions import FileUploadError, FileDownloadError, http_failure_message
+
+
+@contextmanager
+def _private_download(path: Path):
+    target = tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False)
+    pending = Path(target.name)
+    try:
+        with target:
+            yield target
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 # Supported file types and their MIME types
@@ -146,10 +160,12 @@ class FileManager:
                     upload_url,
                     files=files,
                     timeout=timeout,
+                    allow_redirects=False,
                 )
-                response.raise_for_status()
-        except requests.RequestException as e:
-            raise FileUploadError(f"Failed to upload to OSS: {e}", file_path=file_path)
+                if not 200 <= response.status_code < 300:
+                    raise FileUploadError(http_failure_message("OSS upload", response.status_code), file_path=file_path)
+        except requests.RequestException:
+            raise FileUploadError(http_failure_message("OSS upload"), file_path=file_path) from None
 
         # FileId is the UploadDir itself (the unique upload path)
         file_id = upload_dir
@@ -238,16 +254,19 @@ class FileManager:
             FileDownloadError: If download fails.
         """
         save = Path(save_path)
-        save.parent.mkdir(parents=True, exist_ok=True)
         try:
-            response = requests.get(download_url, timeout=timeout, stream=True)
-            response.raise_for_status()
-            with save.open("wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-            return str(save.resolve())
-        except requests.RequestException as e:
-            raise FileDownloadError(f"Failed to download file: {e}")
+            save.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with requests.get(download_url, timeout=timeout, stream=True, allow_redirects=False) as response:
+                if not 200 <= response.status_code < 300:
+                    raise FileDownloadError(http_failure_message("File download", response.status_code))
+                with _private_download(save) as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        f.write(chunk)
+            return str(save.absolute())
+        except requests.RequestException:
+            raise FileDownloadError(http_failure_message("File download")) from None
+        except OSError:
+            raise FileDownloadError("Could not save the downloaded file.") from None
 
     def download_file(
         self,
@@ -272,21 +291,8 @@ class FileManager:
         # Note: This assumes the list_files API returns download URLs
         # Actual implementation may vary based on API behavior
 
-        try:
-            response = requests.get(
-                f"https://dms.aliyuncs.com/files/{file_id}",  # Placeholder URL
-                timeout=timeout,
-                stream=True,
-            )
-            response.raise_for_status()
-
-            with open(save_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-
-            return save_path
-        except requests.RequestException as e:
-            raise FileDownloadError(f"Failed to download file: {e}")
+        self.download_from_url(f"https://dms.aliyuncs.com/files/{file_id}", save_path, timeout)
+        return save_path
 
     def delete_file(self, file_id: str, session_id: Optional[str] = None) -> bool:
         """Delete an uploaded file.
@@ -452,10 +458,12 @@ class AsyncFileManager:
                     upload_url,
                     data=form_data,
                     timeout=aiohttp.ClientTimeout(total=timeout),
+                    allow_redirects=False,
                 ) as response:
-                    response.raise_for_status()
-        except aiohttp.ClientError as e:
-            raise FileUploadError(f"Failed to upload to OSS: {e}", file_path=file_path)
+                    if not 200 <= response.status < 300:
+                        raise FileUploadError(http_failure_message("OSS upload", response.status), file_path=file_path)
+        except (aiohttp.ClientError, TimeoutError):
+            raise FileUploadError(http_failure_message("OSS upload"), file_path=file_path) from None
 
         # FileId is the UploadDir itself (the unique upload path)
         file_id = upload_dir
@@ -530,21 +538,25 @@ class AsyncFileManager:
         Raises:
             FileDownloadError: If download fails.
         """
+        save = Path(save_path)
         try:
+            save.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                     download_url,
                     timeout=aiohttp.ClientTimeout(total=timeout),
+                    allow_redirects=False,
                 ) as response:
-                    response.raise_for_status()
-                    content = await response.read()
-
-                    with open(save_path, "wb") as f:
-                        f.write(content)
-
+                    if not 200 <= response.status < 300:
+                        raise FileDownloadError(http_failure_message("File download", response.status))
+                    with _private_download(save) as f:
+                        async for chunk in response.content.iter_chunked(8192):
+                            f.write(chunk)
             return save_path
-        except aiohttp.ClientError as e:
-            raise FileDownloadError(f"Failed to download file: {e}")
+        except (aiohttp.ClientError, TimeoutError):
+            raise FileDownloadError(http_failure_message("File download")) from None
+        except OSError:
+            raise FileDownloadError("Could not save the downloaded file.") from None
 
     async def delete_file(self, file_id: str, session_id: Optional[str] = None) -> bool:
         """Delete an uploaded file asynchronously.

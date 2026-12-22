@@ -22,6 +22,7 @@ from cli.cmd_import import cmd_import
 from cli.cmd_reports import cmd_reports
 from cli.cmd_workspace import cmd_workspace
 from cli.cmd_agent import cmd_agent
+from cli.log_handler import UnsafeArtifactError
 
 
 def _add_common_endpoint(parent: argparse.ArgumentParser) -> None:
@@ -323,7 +324,7 @@ Mode Description:
         choices=["summary", "detail", "raw"],
         default="summary",
         metavar="MODE",
-        help="Output verbosity: summary (default, conclusion only) | detail (full process) | raw (every SSE event)",
+        help="Output verbosity: summary (default, conclusion only) | detail (full process) | raw (foreground only; use --no-async-run)",
     )
     db_parser.add_argument(
         "--enable-search",
@@ -407,7 +408,7 @@ Mode Description:
         default="summary",
         choices=["summary", "detail", "raw"],
         metavar="MODE",
-        help="Output mode: summary (default, conclusion only) | detail (full process) | raw (all SSE events)",
+        help="Output mode: summary (default, conclusion only) | detail (full process) | raw (foreground only; use --no-async-run)",
     )
     file_parser.add_argument(
         "--enable-search",
@@ -535,7 +536,7 @@ Mode Description:
         choices=["summary", "detail", "raw"],
         default="summary",
         metavar="MODE",
-        help="Output verbosity: summary (default, conclusion only) | detail (full process) | raw (every SSE event)",
+        help="Output verbosity: summary (default, conclusion only) | detail (full process) | raw (foreground only; use --no-async-run)",
     )
     attach_parser.add_argument(
         "--checkpoint",
@@ -1005,6 +1006,12 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n\nInterrupted.", file=sys.stderr)
         sys.exit(130)
-    except Exception as e:
+    except UnsafeArtifactError as e:
         print(f"\nError: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        if args.func in (cmd_db, cmd_file, cmd_attach, cmd_reports):
+            print("\nError: Command failed. Check the session, local artifact permissions, and service access.", file=sys.stderr)
+        else:
+            print(f"\nError: {e}", file=sys.stderr)
         sys.exit(1)

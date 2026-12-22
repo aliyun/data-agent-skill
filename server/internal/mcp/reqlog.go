@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,9 +29,7 @@ const (
 	// RequestLogBasic logs the tool name, caller identity, outcome and
 	// duration — no arguments, so no business data reaches the log.
 	RequestLogBasic
-	// RequestLogFull adds the call arguments with sensitive values redacted.
-	// Arguments carry user questions and table names, so keep it for
-	// troubleshooting rather than steady-state operation.
+	// RequestLogFull adds allowlisted control flags and enum values only.
 	RequestLogFull
 )
 
@@ -80,30 +77,7 @@ func (s *Server) ApplyRequestLogConfig(configured string) {
 	s.reqLog = ParseRequestLogLevel(configured)
 }
 
-// sensitiveArgKeys are argument names whose values are never logged. The
-// identity token is not an argument and is never logged at all.
-var sensitiveArgKeys = map[string]bool{
-	"api_key":       true,
-	"apikey":        true,
-	"token":         true,
-	"auth_token":    true,
-	"secret":        true,
-	"password":      true,
-	"credential":    true,
-	"accesskey":     true,
-	"access_key":    true,
-	"authorization": true,
-	"signature":     true,
-	"jwt":           true,
-	"cookie":        true,
-}
-
-const (
-	maxLoggedValueLen = 128
-	maxLoggedArgsLen  = 4096
-	maxLoggedNodes    = 64
-	maxLoggedDepth    = 8
-)
+const maxLoggedValueLen = 128
 
 // callRecord tracks one tool call so the completion line can report the
 // outcome and how long the call took.
@@ -244,91 +218,30 @@ func identityLabel(user, email string) string {
 	}
 }
 
+// formatArgs never serializes arbitrary keys, IDs, text, or nested input.
+// Even known control arguments must have a recognized type and value.
 func formatArgs(args map[string]any) string {
-	nodes := maxLoggedNodes
-	return logValue(args, 0, &nodes)
-}
-
-func logValue(value any, depth int, nodes *int) string {
-	if depth >= maxLoggedDepth || *nodes <= 0 {
-		return `"<truncated>"`
-	}
-	*nodes--
-	switch value := value.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(value))
-		for k := range value {
-			keys = append(keys, k)
+	safe := make(map[string]any)
+	for _, key := range []string{"auto_confirm", "include_history", "include_remote"} {
+		if value, ok := args[key].(bool); ok {
+			safe[key] = value
 		}
-		sort.Strings(keys)
-		var b strings.Builder
-		b.WriteByte('{')
-		for i, key := range keys {
-			item := `"<redacted>"`
-			if !isSensitiveArg(key) {
-				item = logValue(value[key], depth+1, nodes)
-			}
-			entry := quoteForLog(key) + ":" + item
-			if b.Len()+len(entry)+32 > maxLoggedArgsLen || *nodes <= 0 {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteString(`"<truncated>":true`)
+	}
+	for key, allowed := range map[string][]string{
+		"mode":      {"auto", "lite", "pro", "ultra"},
+		"work_mode": {"ANALYSIS", "CHAT"},
+		"plan_mode": {"force", "disable"},
+	} {
+		value, _ := args[key].(string)
+		for _, choice := range allowed {
+			if value == choice {
+				safe[key] = choice
 				break
 			}
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(entry)
-		}
-		b.WriteByte('}')
-		return b.String()
-	case []any:
-		var b strings.Builder
-		b.WriteByte('[')
-		for i, element := range value {
-			item := logValue(element, depth+1, nodes)
-			if b.Len()+len(item)+24 > maxLoggedArgsLen || *nodes <= 0 {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteString(`"<truncated>"`)
-				break
-			}
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(item)
-		}
-		b.WriteByte(']')
-		return b.String()
-	case string:
-		lower := strings.ToLower(value)
-		if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
-			return `"<url omitted>"`
-		}
-		return quoteForLog(value)
-	case nil:
-		return "null"
-	case bool, int, int32, int64, uint, uint32, uint64, float32, float64, json.Number:
-		return quoteForLog(fmt.Sprint(value))
-	default:
-		return `"<unsupported>"`
-	}
-}
-
-func isSensitiveArg(key string) bool {
-	k := strings.ToLower(key)
-	if sensitiveArgKeys[k] {
-		return true
-	}
-	// Catch composed names such as "x_api_key" or "session_token".
-	for s := range sensitiveArgKeys {
-		if strings.Contains(k, s) {
-			return true
 		}
 	}
-	return false
+	encoded, _ := json.Marshal(safe)
+	return string(encoded)
 }
 
 func quoteForLog(s string) string {

@@ -41,8 +41,12 @@ from data_agent.exceptions import (  # noqa: E402
     ApiError,
     AuthenticationError,
     ConfigurationError,
+    ContentFetchError,
+    FileDownloadError,
     SessionCreationError,
 )
+from data_agent.file_manager import FileManager  # noqa: E402
+from data_agent.sse_client import SSEClient, SSEEvent  # noqa: E402
 from data_agent.models import SessionInfo, SessionStatus  # noqa: E402
 from cli import cmd_send  # noqa: E402
 
@@ -98,7 +102,7 @@ def custom_config(**overrides) -> DataAgentConfig:
 
 
 def ok_response(envelope: dict) -> mock.Mock:
-    resp = mock.Mock()
+    resp = mock.Mock(status_code=200)
     resp.raise_for_status = mock.Mock()
     resp.json = mock.Mock(return_value=envelope)
     return resp
@@ -420,15 +424,65 @@ class CustomHeaderProfile(HermeticEnv):
         self.assertEqual(post.call_count, 1)
         self.assertEqual(ctx.exception.code, "HTTPRequestError")
 
-    def test_debug_log_redacts_injected_header_values(self):
+    def test_debug_log_contains_transport_metadata_only(self):
         buf = io.StringIO()
+        envelope = {**SUCCESS_ENVELOPE, "policy": "test policy value", "OssSignature": "test signature value"}
         with mock.patch.dict(os.environ, {"DATA_AGENT_DEBUG_API": "1"}), \
-                mock.patch("data_agent.client.requests.post", return_value=ok_response(SUCCESS_ENVELOPE)), \
+                mock.patch("data_agent.client.requests.post", return_value=ok_response(envelope)), \
                 redirect_stdout(buf):
-            self.client.send_message(message="hello", session_id="s-1")
+            self.client.send_message(message="test business question", session_id="s-1")
         output = buf.getvalue()
-        self.assertIn("<redacted>", output)
-        self.assertNotIn(HEADER_VALUE, output)
+        self.assertIn("action=SendChatMessage", output)
+        self.assertIn("status=200", output)
+        for value in (HEADER_VALUE, SEND_URL, "test business question", "test policy value", "test signature value"):
+            self.assertNotIn(value, output)
+
+    def test_header_transport_refuses_redirect_status(self):
+        response = http_error_response(307)
+        response.headers = {"x-acs-request-id": "REQ-307"}
+        with mock.patch("data_agent.client.requests.post", return_value=response) as post:
+            with self.assertRaisesRegex(ApiError, "redirect refused") as error:
+                self.client.send_message(message="hello", session_id="s-1")
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+        self.assertEqual(error.exception.request_id, "REQ-307")
+        self.assertNotIn("denied", str(error.exception))
+
+    def test_sse_transport_refuses_non_success_without_response_body(self):
+        config = DataAgentConfig.from_dict({"api_key": "unit-test-key", "region": "cn-hangzhou"})
+        response = mock.MagicMock(status_code=403, text="test sensitive response body")
+        response.__enter__.return_value = response
+        response.headers = {"x-acs-request-id": "REQ-SSE"}
+        with mock.patch("data_agent.sse_client.requests.post", return_value=response) as post:
+            with self.assertRaisesRegex(ContentFetchError, "HTTP 403") as error:
+                list(SSEClient(config).stream_chat_content(session_id="test-session"))
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+        self.assertNotIn("sensitive", str(error.exception))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_download_replaces_existing_file_with_private_permissions(self):
+        response = mock.MagicMock(status_code=200)
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([b"report"])
+        with tempfile.TemporaryDirectory() as workspace:
+            path = Path(workspace) / "report.txt"
+            path.write_bytes(b"old")
+            path.chmod(0o644)
+            with mock.patch("data_agent.file_manager.requests.get", return_value=response) as get:
+                FileManager(self.client).download_from_url("https://download.test/report", str(path))
+            self.assertIs(get.call_args.kwargs["allow_redirects"], False)
+            self.assertEqual(path.read_bytes(), b"report")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_download_error_does_not_display_request_url(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            path = Path(workspace) / "report.txt"
+            failure = requests.ConnectionError("test sensitive download URL")
+            with mock.patch("data_agent.file_manager.requests.get", side_effect=failure):
+                with self.assertRaisesRegex(FileDownloadError, "network error") as error:
+                    FileManager(self.client).download_from_url("https://download.test/report", str(path))
+            self.assertNotIn("sensitive", str(error.exception))
+            self.assertFalse(path.exists())
 
     def test_describe_via_override(self):
         client = DataAgentClient(custom_config(
@@ -541,12 +595,13 @@ class PopProfileInvariance(HermeticEnv):
             client.list_sessions(workspace_id="w-1")
         self.assertEqual(post.call_args[0][0], "https://pre-dataagent.aliyuncs.com/apikey")
 
-    def test_http_error_shape_unchanged(self):
+    def test_http_error_preserves_status_but_not_raw_body(self):
         with mock.patch("data_agent.client.requests.post", return_value=http_error_response(503)):
             with self.assertRaises(ApiError) as ctx:
                 self.client.send_message(message="hello", session_id="s-1")
         self.assertEqual(ctx.exception.code, "HTTPRequestError")
-        self.assertIn("Status: 503", str(ctx.exception))
+        self.assertEqual(ctx.exception.http_status, 503)
+        self.assertNotIn("denied", str(ctx.exception))
 
     def test_stream_endpoint_routing_without_overrides(self):
         cfg = DataAgentConfig.from_dict(
@@ -585,6 +640,39 @@ class PopProfileInvariance(HermeticEnv):
         with mock.patch("data_agent.client.requests.post", return_value=ok_response(envelope)) as post:
             client.list_sessions(workspace_id="w-1")
         self.assertEqual(post.call_args[0][0], "https://other.test/apikey")
+
+
+class PrivateCLIArtifacts(HermeticEnv):
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_session_artifacts_have_private_permissions(self):
+        from cli.log_handler import open_private_file
+
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "session"
+            directory.mkdir(mode=0o755)
+            log = directory / "progress.log"
+            log.write_text("old output", encoding="utf-8")
+            log.chmod(0o644)
+            with open_private_file(log, "a") as target:
+                target.write("new output")
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_raw_mode_suppresses_failure_payload_in_output_and_logs(self):
+        from cli.streaming import _stream_response
+
+        payload = "test private upstream error details"
+        handler = mock.Mock()
+        handler.stream_events.return_value = [SSEEvent("SSE_FAILURE", {}, content=payload)]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(buf):
+            _, _, failure, text = _stream_response(
+                handler, mock.Mock(), "query", output_dir=Path(root), output_mode="raw",
+            )
+            self.assertTrue(failure)
+            for output in (buf.getvalue(), text, *(path.read_text() for path in Path(root).iterdir())):
+                self.assertNotIn(payload, output)
 
 
 class CmdSendCustomBranch(HermeticEnv):

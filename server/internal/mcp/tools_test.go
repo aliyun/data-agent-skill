@@ -413,6 +413,150 @@ func TestSEC01ToolIDsRejectedBeforeWaitRegistrationOrCloud(t *testing.T) {
 	}
 }
 
+func remoteToolContext() context.Context {
+	return context.WithValue(context.Background(), leaseKey{}, &requestLease{})
+}
+
+type filesToolManager struct {
+	sessionManager
+	snap *session.StateSnapshot
+	err  error
+}
+
+func (m filesToolManager) GetStatus(string) (*session.StateSnapshot, error) { return m.snap, m.err }
+
+type filesToolClient struct {
+	dataAgentClient
+	calls [][4]string
+}
+
+func (c *filesToolClient) ListFiles(_ context.Context, id, agent, workspace, category string) ([]dataagent.FileInfo, error) {
+	c.calls = append(c.calls, [4]string{id, agent, workspace, category})
+	return nil, nil
+}
+
+func TestListFilesRequiresTenantStateButStdioAllowsHistory(t *testing.T) {
+	client := &filesToolClient{}
+	s := &Server{client: client}
+	req := callReq("data_agent_list_files", map[string]any{"session_id": "local-session", "category": "WebReport"})
+	for _, lookupErr := range []error{nil, session.ErrSessionUnavailable, errors.New("synthetic internal storage failure")} {
+		s.mgr = filesToolManager{err: lookupErr}
+		res, err := s.handleListFiles(remoteToolContext(), req)
+		if err != nil || res == nil || !res.IsError || resultText(res) != "session not found or unavailable" || len(client.calls) != 0 {
+			t.Fatalf("remote files without tenant state: result=%+v err=%v calls=%v", res, err, client.calls)
+		}
+	}
+
+	s.mgr = filesToolManager{snap: &session.StateSnapshot{AgentID: "saved-agent", WorkspaceID: "saved-workspace"}}
+	res, err := s.handleListFiles(remoteToolContext(), req)
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("owned files: result=%+v err=%v", res, err)
+	}
+	s.mgr = filesToolManager{err: session.ErrSessionUnavailable}
+	res, err = s.handleListFiles(context.Background(), req)
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("local history fallback: result=%+v err=%v", res, err)
+	}
+	want := [][4]string{{"local-session", "saved-agent", "saved-workspace", "WebReport"}, {"local-session", "", "", "WebReport"}}
+	if !reflect.DeepEqual(client.calls, want) {
+		t.Fatalf("files calls = %v, want %v", client.calls, want)
+	}
+}
+
+func TestRemoteSessionToolsDenyUntrackedSession(t *testing.T) {
+	// No client on the real manager: these operations must not consult upstream
+	// for an untracked ID. The resolver only supplies the tenant scope.
+	mgr, err := session.NewManager(nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	s := &Server{waits: newWaitRegistry(), resolve: func(context.Context) (*session.Manager, *dataagent.Client, SessionDefaults, error) {
+		return mgr, &dataagent.Client{}, SessionDefaults{}, nil
+	}}
+	args := map[string]any{"session_id": "untracked", "message": "synthetic follow-up", "wait_timeout": float64(1)}
+	for name, handler := range map[string]func(*Server, context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){
+		"data_agent_status": (*Server).handleStatus, "data_agent_wait_result": (*Server).handleWaitResult,
+		"data_agent_result": (*Server).handleResult, "data_agent_send": (*Server).handleSend,
+		"data_agent_stop_session": (*Server).handleStopSession, "data_agent_watch_session": (*Server).handleWatchSession,
+		"data_agent_list_files": (*Server).handleListFiles,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := s.withTenant(handler)(remoteToolContext(), callReq(name, args))
+			if err != nil || res == nil || !res.IsError || resultText(res) != "session not found or unavailable" {
+				t.Fatalf("expected uniform denial: result=%+v err=%v", res, err)
+			}
+		})
+	}
+	if got := mgr.ListAllSessions(); len(got) != 0 {
+		t.Fatalf("denial registered session state: %v", got)
+	}
+}
+
+func TestRemoteToolErrorDoesNotReflectAPIError(t *testing.T) {
+	client := newRequestIDTestClient(t, &dataagent.Credential{AccessKeyID: "test-id", AccessKeySecret: "test-secret"}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"Code":"synthetic-private-code","Message":"synthetic-private-message","RequestId":"synthetic-private-id"}`)
+	})
+	s := &Server{client: client}
+	req := callReq("data_agent_list_workspaces", nil)
+	for _, ctx := range []context.Context{remoteToolContext(), context.Background()} {
+		res, err := s.handleListWorkspaces(ctx, req)
+		if err != nil || res == nil || !res.IsError {
+			t.Fatalf("expected a tool error: result=%+v err=%v", res, err)
+		}
+		if got := resultText(res); leaseFrom(ctx) != nil && got != "failed to list workspaces" {
+			t.Fatalf("remote response was not a fixed error: %q", got)
+		} else if leaseFrom(ctx) == nil && !strings.Contains(got, "synthetic-private-message") {
+			t.Fatalf("local error lost its detail: %q", got)
+		}
+	}
+}
+
+type snapshotToolManager struct{ waitManager }
+
+func (m *snapshotToolManager) WatchSession(context.Context, session.WatchOpts) (*session.StateSnapshot, error) {
+	return &m.snap, nil
+}
+
+func (m *snapshotToolManager) GetResult(string) (*session.StateSnapshot, error) { return &m.snap, nil }
+func (m *snapshotToolManager) ReadImages(string) ([]session.Image, error)       { return nil, nil }
+
+func TestSessionToolResponsesHideSSEFailureOnlyRemotely(t *testing.T) {
+	const rawFailure = "synthetic-private-upstream-failure"
+	mgr := &snapshotToolManager{waitManager{reason: "error", snap: session.StateSnapshot{
+		SessionID: "owned", Status: session.StatusError, Checkpoint: 5,
+		ErrorMessage: rawFailure, Conclusions: []string{"prior result"},
+	}}}
+	s := &Server{mgr: mgr, waits: newWaitRegistry()}
+	for name, handler := range map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){
+		"status": s.handleStatus, "wait": s.handleWaitResult, "watch": s.handleWatchSession, "result": s.handleResult,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := callReq("data_agent_"+name, map[string]any{"session_id": "owned"})
+			for _, tc := range []struct {
+				ctx  context.Context
+				want string
+			}{{remoteToolContext(), "Data Agent session failed."}, {context.Background(), rawFailure}} {
+				res, err := handler(tc.ctx, req)
+				if err != nil || res == nil || res.IsError {
+					t.Fatalf("expected structured session response: %+v err=%v", res, err)
+				}
+				out := decodeResult(t, res)
+				if out["error_message"] != tc.want || out["status"] != "error" || out["session_id"] != "owned" {
+					t.Fatalf("incorrect session response: %v", out)
+				}
+				if name == "wait" && (out["reason"] != "error" || out["checkpoint"] != float64(5)) {
+					t.Fatalf("wait lost terminal state: %v", out)
+				}
+				if name == "result" && !reflect.DeepEqual(out["conclusions"], []any{"prior result"}) {
+					t.Fatalf("result lost prior conclusions: %v", out)
+				}
+			}
+		})
+	}
+}
+
 func TestSessionIDsRejectedBeforeTenantResolution(t *testing.T) {
 	resolutions := 0
 	s := &Server{waits: newWaitRegistry(), resolve: func(context.Context) (*session.Manager, *dataagent.Client, SessionDefaults, error) {

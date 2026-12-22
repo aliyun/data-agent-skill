@@ -8,21 +8,21 @@ Output modes:
                         suggestions, reports. Process details suppressed.
   "detail"            -- full: plan progress, status changes, step titles,
                         jupyter cell results, plus everything in summary.
-  "raw"               -- every SSE event printed verbatim.
+  "raw"               -- event previews to foreground stdout only.
 
 Author: Tinker
 Created: 2026-03-03
 """
 
 import json
-from dataclasses import dataclass, field, asdict
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from datetime import datetime
-import sys
 import threading
 
-from cli.log_handler import StructuredLogHandler
+from cli.log_handler import StructuredLogHandler, open_private_file
 
 # ---------------------------------------------------------------------------
 # StreamState — shared mutable state across events within one stream
@@ -94,39 +94,36 @@ def init_structured_logging(output_dir: Optional[Path] = None):
     """
     global _progress_jsonl_file, _progress_log_file
 
-    if output_dir:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        if not _progress_jsonl_file:
-            _progress_jsonl_file = open(output_dir / "progress.jsonl", "w", encoding="utf-8")
+    if not output_dir:
+        return
 
-        # Only open progress.log if not already set
-        if not _progress_log_file:
-            log_path = output_dir / "progress.log"
-            # In worker processes, stdout is redirected to progress.log,
-            # so check if that's the case and reuse that fd
-            if hasattr(sys.stdout, 'name') and sys.stdout.name == str(log_path):
-                # stdout is already redirected to progress.log, reuse that fd
-                _progress_log_file = sys.stdout
-            else:
-                # In sync mode, open the log file directly
-                _progress_log_file = open(log_path, "w", encoding="utf-8")
+    with _jsonl_lock:
+        if _progress_jsonl_file:
+            return
+        jsonl_file = open_private_file(output_dir / "progress.jsonl", "w")
+        try:
+            # Workers already send stdout to a private progress.log.
+            if os.environ.get("DATA_AGENT_ASYNC_WORKER") != "1":
+                _progress_log_file = open_private_file(output_dir / "progress.log", "w")
+        except BaseException:
+            jsonl_file.close()
+            raise
+        _progress_jsonl_file = jsonl_file
 
 
 def close_structured_logging():
     """Close the structured logging files."""
     global _progress_jsonl_file, _progress_log_file
 
-    if _progress_jsonl_file:
-        _progress_jsonl_file.close()
-        _progress_jsonl_file = None
-
-    # Only close _progress_log_file if it's not sys.stdout (which happens
-    # when stdout is redirected to progress.log in worker processes)
-    if _progress_log_file and _progress_log_file is not sys.stdout:
-        _progress_log_file.close()
-        _progress_log_file = None
-    elif _progress_log_file is sys.stdout:
-        _progress_log_file = None
+    with _jsonl_lock:
+        jsonl_file, log_file = _progress_jsonl_file, _progress_log_file
+        _progress_jsonl_file = _progress_log_file = None
+        try:
+            if jsonl_file:
+                jsonl_file.close()
+        finally:
+            if log_file:
+                log_file.close()
 
 
 def write_to_jsonl(data: dict):
@@ -135,13 +132,11 @@ def write_to_jsonl(data: dict):
     Args:
         data: Dictionary containing structured log data
     """
-    global _progress_jsonl_file
-    if not _progress_jsonl_file:
-        return
-
-    log_data = dict(data)
-    log_data.setdefault("timestamp", datetime.now().isoformat())
     with _jsonl_lock:
+        if not _progress_jsonl_file:
+            return
+        log_data = dict(data)
+        log_data.setdefault("timestamp", datetime.now().isoformat())
         _progress_jsonl_file.write(json.dumps(log_data, ensure_ascii=False) + "\n")
         _progress_jsonl_file.flush()
 
@@ -152,22 +147,10 @@ def write_to_progress_log(text: str):
     Args:
         text: Text to write to the plain text log
     """
-    global _progress_log_file
-
-    # Skip writing if in worker process where stdout is redirected to progress.log
-    # This prevents duplication since print() calls already go to the same file
-    import os
-    if os.environ.get("DATA_AGENT_ASYNC_WORKER") == "1":
-        return
-
-    if _progress_log_file:
-        _progress_log_file.write(text)
-        _progress_log_file.flush()
-    else:
-        # Debug: log to file if _progress_log_file is None
-        debug_file = Path("/tmp/data_agent_debug.log")
-        with open(debug_file, "a") as f:
-            f.write(f"DEBUG: _progress_log_file is None, cannot write: {text[:50]}...\n")
+    with _jsonl_lock:
+        if _progress_log_file:
+            _progress_log_file.write(text)
+            _progress_log_file.flush()
 
 
 def _out(state: StreamState, text: str = "", **kwargs) -> None:
@@ -177,7 +160,6 @@ def _out(state: StreamState, text: str = "", **kwargs) -> None:
     conclusions, plans, SQL, reports, insights, recommendations, etc.
     """
     # In worker process, force flush after each print for real-time logging
-    import os
     if os.environ.get("DATA_AGENT_ASYNC_WORKER") == "1":
         kwargs['flush'] = True
 
@@ -211,7 +193,6 @@ def _log(state: StreamState, text: str = "", **kwargs) -> None:
     progress, status changes, intermediate code execution results, etc.
     """
     # In worker process, force flush after each print for real-time logging
-    import os
     if os.environ.get("DATA_AGENT_ASYNC_WORKER") == "1":
         kwargs['flush'] = True
 
@@ -285,9 +266,8 @@ class StreamState:
     # Result flags
     got_content: bool = False
     need_user_confirm: bool = False
-    # Non-empty when data/task_finish delivered a task failure notice: the
-    # backend reports data-preparation failures as plain text (i18n template),
-    # not JSON, so the failure is detected by template prefix.
+    # Set on SSE failure or a data/task_finish failure notice. The latter
+    # is detected by the backend's plain-text i18n template prefix.
     task_failed_message: Optional[str] = None
 
     # Turn counter for multi-turn display
@@ -325,31 +305,31 @@ def _print_event(
         state.last_checkpoint = event.checkpoint
         if state.output_dir:
             try:
-                with open(state.output_dir / "checkpoint.txt", "w") as f:
+                with open_private_file(state.output_dir / "checkpoint.txt", "w") as f:
                     f.write(str(event.checkpoint))
-            except Exception:
+            except OSError:
                 pass
 
-    # -- raw mode -- (diagnostic, not recorded to output.md)
-    if output_mode == "raw":
+    # Raw diagnostics are foreground-only. Worker stdout is progress.log,
+    # so workers use the regular summary handlers for status/results instead.
+    if output_mode == "raw" and os.environ.get("DATA_AGENT_ASYNC_WORKER") == "1":
+        output_mode = "summary"
+        if state is not None:
+            state.output_mode = output_mode
+
+    if output_mode == "raw" and event.event_type != "SSE_FAILURE":
         cat = f" cat={event.category}" if event.category else ""
         cp = f" cp={event.checkpoint}" if event.checkpoint is not None else ""
         ct = f" ct={event.content_type}" if getattr(event, "content_type", None) else ""
-        msg1 = f"[{event.event_type}]{cat}{cp}{ct}"
-        if state is not None:
-            _log(state, msg1)
-        else:
-            print(msg1)
+        print(f"[{event.event_type}]{cat}{cp}{ct}")
         if content:
             preview = content[:600] + ("...(truncated)" if len(content) > 600 else "")
-            msg2 = f"  {preview}"
-            if state is not None:
-                _log(state, msg2)
-            else:
-                print(msg2)
+            print(f"  {preview}")
+        if state is not None:
+            state.got_content |= bool(content)
         return bool(content), False
 
-    # -- summary / detail: delegate to stateful dispatch --
+    # Summary/detail or a sanitized failure in raw mode.
     if state is None:
         state = StreamState(output_mode=output_mode)
     _dispatch_event(state, event)
@@ -388,24 +368,12 @@ def _stream_response(
 
     try:
         for event in message_handler.stream_events(session, query, data_source=data_source):
-            # Log SSE event to JSONL (disabled per user request to disable progress.jsonl)
-            # write_to_jsonl({
-            #     'type': 'sse_event',
-            #     'event_type': event.event_type,
-            #     'category': event.category,
-            #     'content': event.content,
-            #     'data': event.data,
-            #     'raw_event': asdict(event)
-            # })
-
             if event.event_type == "SSE_FINISH":
                 break
             _print_event(event, output_mode, state=state)
+        _finalize_stream(state)
     finally:
-        # Close structured logging
         close_structured_logging()
-
-    _finalize_stream(state)
 
     if state.got_content and not state.need_user_confirm:
         _out(state, "")  # final newline after streaming
@@ -459,11 +427,9 @@ def _stream_existing_response(
             if event.event_type == "SSE_FINISH":
                 break
             _print_event(event, output_mode, state=state)
+        _finalize_stream(state)
     finally:
-        # Close structured logging
         close_structured_logging()
-
-    _finalize_stream(state)
 
     if state.got_content and not state.need_user_confirm:
         _out(state, "")  # final newline after streaming
@@ -539,7 +505,7 @@ def _dispatch_event(state: StreamState, event: SSEEvent) -> None:
         _out(state, "\n[Canceled] 任务已取消")
         state.got_content = True
     elif et == "SSE_FAILURE":
-        _handle_sse_failure(state, event)
+        _handle_sse_failure(state)
 
 
 # ---------------------------------------------------------------------------
@@ -1072,18 +1038,9 @@ def _handle_ask_plan(state: StreamState, content: str) -> None:
         state.need_user_confirm = False
 
 
-def _handle_sse_failure(state: StreamState, event: SSEEvent) -> None:
-    """Handle SSE_FAILURE events."""
-    content = event.content or ""
-    ct = getattr(event, "content_type", None)
-
-    error_msg = content
-    if ct == "json":
-        try:
-            data = json.loads(content)
-            error_msg = data.get("message", data.get("error", content))
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    _out(state, f"\n[Error] {error_msg}")
+def _handle_sse_failure(state: StreamState) -> None:
+    """Report a stream failure without echoing the server's payload."""
+    state.task_failed_message = "SSE stream failed. Check the session status before retrying."
+    state.need_user_confirm = False
+    _out(state, f"\n[Error] {state.task_failed_message}")
     state.got_content = True

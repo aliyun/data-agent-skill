@@ -2,6 +2,8 @@
 
 状态：已实现；已完成本地回归、竞态检查、兼容性验证及有界的真实双接入 pro/lite 分析。尚不代表生产部署、真实 JWT 平台续期或差异角色权限验收，详见第 13 节及[上线前检查](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#release-checklist)。
 
+后续 TAG 阶段见 [飞书 TAG SPEC](SPEC_FEISHU_TAG_AUTH.md)与[安装示例](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#feishu-tag)：新增独立 `feishu_tag` provider、RS256/JWKS 与强制双凭证。本文“不包含新算法/JWKS”等条款只描述原阶段范围，第 13 节保留原阶段验证记录，不作为 TAG 实现或真实平台验收证据。
+
 ## 1. 目标与术语
 
 一个 MCP Server、同一组 MCP 路径同时接入多个上游智能体：

@@ -12,7 +12,8 @@ Created: 2026-10-21
 
 import argparse
 import sys
-from pathlib import Path
+
+from cli.log_handler import open_private_file, session_path
 
 from data_agent import (
     DataAgentConfig,
@@ -56,12 +57,14 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     # Local async-worker hint: db/file --async-run sessions record their
     # worker state in sessions/<id>/status.txt relative to the CLI working
-    # directory. Read-only convenience; the describe status above is
-    # authoritative.
-    worker_status_file = Path(f"sessions/{session_id}/status.txt")
-    if worker_status_file.exists():
-        worker_status = worker_status_file.read_text(encoding="utf-8").strip()
-        print(f"  Local async worker: {worker_status}")
+    # directory. This hint does not replace the authoritative status above.
+    try:
+        with open_private_file(session_path(session_id) / "status.txt", "r") as status_file:
+            worker_status = status_file.read(32).strip()
+        if worker_status in {"running", "waiting_input", "completed", "failed"}:
+            print(f"  Local async worker: {worker_status}")
+    except (OSError, UnicodeError):
+        pass  # Local status is optional; never trust an unsafe path.
 
     if status == "WAIT_INPUT":
         print("\n⚠️  Session is in WAIT_INPUT state.")

@@ -12,7 +12,7 @@ metadata:
 
 Use the already registered `data-agent` MCP server. Installing this skill supplies instructions, not a running server or tool registration. Expect 19 `data_agent_*` tools with the gateway off, 28 with `agent_gateway.enabled=true` (9 gateway tools), or 30 with `agent_gateway.data_sources_enabled=true` too (11 gateway tools), before host filtering. Both flags default to `false`; the P2b flag requires `enabled=true`. Keep P2a under the base switch; the original six contracts are unchanged.
 
-Keep historical gateway checks separate from current analysis validation. Local regressions and bounded real-cloud multi-access analysis have been exercised, but real JWT-platform, credential-lifecycle, differential-role and least-privilege acceptance remain deployment-specific. Do not infer production isolation from tool visibility, HTTP 200, equal role results or AssumeRole success; load the [release checklist](references/INSTALLATION.md#release-checklist) for acceptance questions.
+Keep historical gateway checks separate from current analysis validation. Legacy single-access real-cloud creation, waiting, results and restart-history recovery have passed, alongside local regressions and prior bounded multi-access analysis. These do not validate real Feishu TAG issuance/renewal, differential-role or least-privilege acceptance. Do not infer production isolation from tool visibility, completed status, equal role results or AssumeRole success; load the [release checklist](references/INSTALLATION.md#release-checklist) for acceptance questions.
 
 ## Mandatory Rules
 
@@ -54,7 +54,9 @@ The following mapping rules apply to **legacy single access**:
 - Allow a missing Header `session_name_claim` value to fall back to user_id/email. Require an explicitly selected non-default JWT claim to exist; only default user_id can fall back to email. Treat RoleSessionName as attribution, not authorization.
 - Preserve `principal-v2` namespace/`auth_mode`/scope/typed-subject isolation for protocol sessions, tenant caches and history, including shared mappings. Do not merge Header/JWT history or migrate v1 automatically; do not allow anonymous/global-AK fallback.
 
-For **multi-access**, each party selects its token/JWT headers and raw/Bearer format. Only the selected party's JWT keys are used. A wholly absent JWT permits trusted Header identity unless that party sets `jwt.required_claims`; present invalid JWTs never downgrade. All accepted users share `identity.default_role`, with no user whitelist or per-user role binding. Preserve `principal-v3` isolation including the access-party ID; do not import v2 history automatically. Root `workspace_id/custom_agent_id/mode` are shared business defaults, not access-control rules.
+For **multi-access**, each party selects its token/JWT headers and raw/Bearer format. Only the selected party's JWT keys are used. For the legacy `hs256` provider, a wholly absent JWT permits trusted Header identity unless that party sets `jwt.required_claims`; present invalid JWTs never downgrade. All accepted users share `identity.default_role`, with no user whitelist or per-user role binding. Preserve `principal-v3` isolation including the access-party ID; do not import v2 history automatically. Root `workspace_id/custom_agent_id/mode` are shared business defaults, not access-control rules.
+
+For **Feishu TAG**, require the separate `feishu_tag` provider and both platform token and signed TAG JWT on every HTTP/SSE method; require signed `lark_user_id` and exact authorization of the complete agent sub. Never fall back to Header/email, select a different party or treat the shared RAM role as employee ACLs. The administrator shares the platform credential; employees need no individual token setup. Enable JWT identity transfer, not Feishu's “self-hosted” authentication option. Load [TAG installation and external gates](references/INSTALLATION.md#feishu-tag) or [TAG SPEC](../server/SPEC_FEISHU_TAG_AUTH.md) only for setup questions. Synthetic local E2E is not real-platform/STS evidence; actual administrator-supplied JWKS/sub/public URL, plugin authorization, full-method dual credentials and real renewal/cloud acceptance are still required. dacli's legacy Aily headers do not support TAG.
 
 Keep stdio local-only; do not claim same-role users or local owner markers provide cloud row isolation. Never self-migrate history, claim unowned directories or modify real secrets/permissions/deployments; refer these to the administrator and linked setup requirements. The independent Python CLI remains separate.
 
@@ -188,7 +190,7 @@ Use only for a one-shot user-requested check or when wait_result is unavailable.
 
 | Tool | Parameters | Behavior |
 |---|---|---|
-| `data_agent_watch_session` | `session_id`, `agent_id?`, `workspace_id?`, `mode?`, `auto_confirm=true` | Attach monitoring to an existing remote/Console session; returns session identity, status, mode and progress fields |
+| `data_agent_watch_session` | `session_id`, `agent_id?`, `workspace_id?`, `mode?`, `auto_confirm=true` | Resume an owned session over HTTP/SSE; local stdio can also attach to a remote/Console session |
 | `data_agent_send` | `session_id`, `message` | Send confirmations, human input or follow-up; returns `{ok, status}`; revives completed sessions from persisted state |
 | `data_agent_result` | `session_id` | Text JSON `{status, conclusions, artifacts, images, confirmations, recommended_questions, error_message}`, followed by chart ImageContent blocks |
 | `data_agent_list_sessions` | `include_history=false`, `include_remote=false`, `workspace_id?` | List local sessions; history adds persisted completed/error sessions; remote listing queries the cloud identity's visible scope, not a local-isolation guarantee |
@@ -200,7 +202,7 @@ Keep the existing session for follow-up questions on the same data, including li
 
 | Tool | Parameters | Result |
 |---|---|---|
-| `data_agent_list_files` | `session_id`, `category?` | `[{file_id, filename, file_type, file_size, download_url}, ...]` |
+| `data_agent_list_files` | `session_id`, `category?` | `[{file_id, filename, file_type, file_size, download_url}, ...]`; remote callers must own the session locally |
 | `data_agent_get_upload_signature` | `file_name`, `file_size` | `{upload_host, oss_key, form_fields, file_content_type, instructions}` |
 | `data_agent_upload_callback` | `file_name`, `oss_key`, `file_size` | `{file_id, file_name, size}` |
 

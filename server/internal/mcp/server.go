@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -240,6 +241,8 @@ func (s *Server) EnableJWTIdentity(header string) {
 	}
 }
 
+const tenantUnavailableMessage = "Tenant resolution unavailable."
+
 // withTenant wraps a tool handler so it runs against the tenant resolved from
 // the request context. The Server is shallow-copied with the tenant's manager,
 // client, and session defaults swapped in, keeping the handlers themselves
@@ -260,6 +263,9 @@ func (s *Server) withTenant(h func(*Server, context.Context, mcp.CallToolRequest
 			}
 			s.stats.end(req.Params.Name, time.Since(started), err != nil, err == nil && res != nil && res.IsError)
 			rec.finish(res, err)
+			if err != nil && leaseFrom(ctx) != nil {
+				res, err = nil, errors.New("tool execution failed")
+			}
 			// After logging: stamp tool errors with the request id so the
 			// caller-visible message links back to the server log.
 			rec.tagError(res)
@@ -279,7 +285,7 @@ func (s *Server) withTenant(h func(*Server, context.Context, mcp.CallToolRequest
 
 		if s.resolve == nil {
 			if leaseFrom(ctx) != nil {
-				return mcp.NewToolResultError("Tenant resolution unavailable."), nil
+				return mcp.NewToolResultError(tenantUnavailableMessage), nil
 			}
 			if rec != nil {
 				rec.stage = "tool"
@@ -294,11 +300,19 @@ func (s *Server) withTenant(h func(*Server, context.Context, mcp.CallToolRequest
 			if rec != nil {
 				rec.cause = err
 			}
+			if leaseFrom(ctx) != nil {
+				var gatewayErr *dataagent.GatewayError
+				if errors.As(err, &gatewayErr) && gatewayErr != nil {
+					// Error maps the typed code to a fixed message, unlike Message.
+					return mcp.NewToolResultError(gatewayErr.Error()), nil
+				}
+				return mcp.NewToolResultError(tenantUnavailableMessage), nil
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if mgr == nil || client == nil {
 			if leaseFrom(ctx) != nil {
-				return mcp.NewToolResultError("Tenant resolution unavailable."), nil
+				return mcp.NewToolResultError(tenantUnavailableMessage), nil
 			}
 			if rec != nil {
 				rec.stage = "tool"

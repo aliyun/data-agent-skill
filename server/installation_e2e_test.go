@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,21 +35,28 @@ import (
 )
 
 const (
-	installationSalesToken  = "synthetic-installation-sales-token"
-	installationPortalToken = "synthetic-installation-portal-token"
-	installationJWTSecret   = "synthetic-installation-jwt-signing-secret"
-	installationLegacyToken = "synthetic-installation-legacy-token"
-	installationBaseAK      = "synthetic-installation-base-ak"
-	installationBaseSK      = "synthetic-installation-base-sk"
-	installationBaseSTS     = "synthetic-installation-base-sts"
-	installationRoleAK      = "synthetic-installation-role-ak"
-	installationRoleSK      = "synthetic-installation-role-sk"
-	installationRoleSTS     = "synthetic-installation-role-sts"
-	installationRole        = "acs:ram::123456789012:role/installation-shared"
-	installationWorkspace   = "installation-root-workspace"
-	installationConclusion  = "installation fixture analysis completed"
-	installationInitialize  = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"installation-e2e","version":"1"}}}`
-	installationToolCall    = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"data_agent_list_workspaces","arguments":{}}}`
+	installationTAGToken      = "synthetic-installation-tag-token"
+	installationTAGOtherToken = "synthetic-installation-tag-other-token"
+	installationTAGAudience   = "https://mcp.installation.invalid/mcp"
+	installationTAGSubject    = "wimse://ai.feishu.cn/tenant/installation-tenant/agent/installation-agent"
+	installationTAGJWKSPath   = "/tag/jwks"
+	installationNotification  = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	installationToolsList     = `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`
+	installationSalesToken    = "synthetic-installation-sales-token"
+	installationPortalToken   = "synthetic-installation-portal-token"
+	installationJWTSecret     = "synthetic-installation-jwt-signing-secret"
+	installationLegacyToken   = "synthetic-installation-legacy-token"
+	installationBaseAK        = "synthetic-installation-base-ak"
+	installationBaseSK        = "synthetic-installation-base-sk"
+	installationBaseSTS       = "synthetic-installation-base-sts"
+	installationRoleAK        = "synthetic-installation-role-ak"
+	installationRoleSK        = "synthetic-installation-role-sk"
+	installationRoleSTS       = "synthetic-installation-role-sts"
+	installationRole          = "acs:ram::123456789012:role/installation-shared"
+	installationWorkspace     = "installation-root-workspace"
+	installationConclusion    = "installation fixture analysis completed"
+	installationInitialize    = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"installation-e2e","version":"1"}}}`
+	installationToolCall      = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"data_agent_list_workspaces","arguments":{}}}`
 )
 
 // Only this test subprocess trusts the fixture CA and blocks non-fixture egress.
@@ -80,7 +91,7 @@ func installationFixtureTransport(address string, ca []byte) (*http.Transport, e
 		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 		// SDK timeout setup can replace DialContext, so Proxy must also reject non-fixture traffic.
 		Proxy: func(r *http.Request) (*url.URL, error) {
-			if r.URL.Scheme != "https" || r.URL.Host != address {
+			if r.URL.Scheme != "https" || r.URL.Host != address || (r.URL.EscapedPath() != "" && r.URL.EscapedPath() != "/" && r.URL.EscapedPath() != installationTAGJWKSPath) {
 				return nil, fmt.Errorf("installation fixture blocked outbound request")
 			}
 			return nil, nil
@@ -103,17 +114,36 @@ type installationRecord struct {
 }
 
 type installationFixture struct {
-	server      *httptest.Server
-	mu          sync.Mutex
-	records     []installationRecord
-	nextSession int
-	local       bool
+	server       *httptest.Server
+	mu           sync.Mutex
+	records      []installationRecord
+	nextSession  int
+	local        bool
+	jwks         []byte
+	jwksRequests int
 }
 
 func newInstallationFixture(t *testing.T, local bool) *installationFixture {
 	t.Helper()
 	f := &installationFixture{local: local}
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == installationTAGJWKSPath {
+			if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" || r.Header.Get("X-Tag-Identity-Token") != "" || r.Header.Get("x-acs-security-token") != "" {
+				t.Error("JWKS request used unexpected method/query or leaked inbound/cloud credentials")
+			}
+			f.mu.Lock()
+			f.jwksRequests++
+			body := append([]byte(nil), f.jwks...)
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+			return
+		}
+		if r.URL.Path != "/" {
+			t.Error("unexpected fixture upstream path")
+			http.NotFound(w, r)
+			return
+		}
 		if err := r.ParseForm(); err != nil {
 			t.Error("fixture cannot decode upstream form")
 			http.Error(w, "invalid form", http.StatusBadRequest)
@@ -192,7 +222,7 @@ func (f *installationFixture) snapshot() []installationRecord {
 }
 
 // Read documentation fixtures directly so installation examples cannot silently drift.
-func installationExamples(t *testing.T) (string, string) {
+func installationExamples(t *testing.T) (string, string, string) {
 	t.Helper()
 	path, err := filepath.Abs(filepath.Join("..", "alibabacloud-data-agent-mcp-skill", "references", "INSTALLATION.md"))
 	if err != nil {
@@ -203,8 +233,8 @@ func installationExamples(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 	parts := strings.Split(string(data), "```yaml\n")
-	if len(parts) != 3 {
-		t.Fatalf("INSTALLATION must contain exactly the two reviewed YAML examples, got %d", len(parts)-1)
+	if len(parts) != 4 {
+		t.Fatalf("INSTALLATION must contain exactly the three reviewed YAML examples, got %d", len(parts)-1)
 	}
 	var examples []string
 	for _, part := range parts[1:] {
@@ -217,7 +247,12 @@ func installationExamples(t *testing.T) (string, string) {
 	if !strings.Contains(examples[0], "aily_sales:") || !strings.Contains(examples[0], "portal_finance:") || !strings.Contains(examples[1], "  default:") {
 		t.Fatal("installation identity examples changed; review E2E expectations")
 	}
-	return examples[0], examples[1]
+	for _, required := range []string{"    feishu_tag:", "auth_token_env: FEISHU_MCP_TOKEN", "token_format: bearer", "token: Authorization", "enabled: true", "provider: feishu_tag", "header: X-Tag-Identity-Token", "token_format: raw", "jwks_url: \"<jwks-url-from-feishu-admin>\"", "audience: \"<registered-public-mcp-url-with-path>\"", "allowed_subjects:", "wimse://ai.feishu.cn/tenant/<tenant-id>/agent/<agent-id>", "session_name_claim: user_id"} {
+		if !strings.Contains(examples[2], required) {
+			t.Fatalf("TAG installation example changed (%s); review E2E expectations", required)
+		}
+	}
+	return examples[0], examples[1], examples[2]
 }
 
 type installationBuffer struct {
@@ -269,10 +304,18 @@ func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, exam
 	endpoint := strings.TrimPrefix(f.server.URL, "https://")
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.server.Certificate().Raw})
 	installationWrite(t, filepath.Join(dir, "fixture-ca.pem"), string(ca))
-	body := strings.NewReplacer("<workspace-id>", installationWorkspace, "<account-id>", "123456789012", "<default-role>", "installation-shared").Replace(example)
+	body := strings.NewReplacer(
+		"<workspace-id>", installationWorkspace, "<account-id>", "123456789012", "<default-role>", "installation-shared",
+		"<jwks-url-from-feishu-admin>", f.server.URL+installationTAGJWKSPath,
+		"<registered-public-mcp-url-with-path>", installationTAGAudience,
+		"<tenant-id>", "installation-tenant", "<agent-id>", "installation-agent",
+	).Replace(example)
 	body += fmt.Sprintf("\ndms_unit: cn-hangzhou\ndata_agent_endpoint: %q\ndms_enterprise_endpoint: %q\nsts:\n  endpoint: %q\n", endpoint, endpoint, endpoint)
 	installationWrite(t, filepath.Join(dir, "installation.yaml"), body)
 	env := "SALES_MCP_TOKEN=" + installationSalesToken + "\nFINANCE_MCP_TOKEN=" + installationPortalToken + "\nSALES_JWT_SECRET=" + installationJWTSecret + "\n"
+	if strings.Contains(example, "provider: feishu_tag") {
+		env += "FEISHU_MCP_TOKEN=" + installationTAGToken + "\nFEISHU_SECOND_MCP_TOKEN=" + installationTAGOtherToken + "\n"
+	}
 	if legacy {
 		env = "IDENTITY_AUTH_TOKEN=" + installationLegacyToken + "\n"
 	}
@@ -286,7 +329,7 @@ func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, exam
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	t.Cleanup(cancel)
 	p := &installationProcess{ctx: ctx, dir: dir, kind: kind, rootMode: "auto", done: make(chan struct{}), secrets: []string{
-		installationSalesToken, installationPortalToken, installationJWTSecret, installationLegacyToken,
+		installationSalesToken, installationPortalToken, installationJWTSecret, installationLegacyToken, installationTAGToken, installationTAGOtherToken,
 		installationBaseAK, installationBaseSK, installationBaseSTS, installationRoleAK, installationRoleSK, installationRoleSTS,
 	}}
 	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestInstallationE2ESubprocess$")
@@ -433,6 +476,12 @@ func startInstallationProcessIn(t *testing.T, f *installationFixture, kind, exam
 	return p
 }
 
+type installationWireRecord struct {
+	method, path, rpc string
+	status            int
+	dualToken         bool
+}
+
 // mcp-go v0.32 Close omits credentials, so the transport must attach them even to DELETE.
 type installationProtocol struct {
 	client     *mcpclient.Client
@@ -442,15 +491,32 @@ type installationProtocol struct {
 	path, id   string
 	deleteDone chan struct{}
 	deleteOnce sync.Once
+	wire       []installationWireRecord
 }
 
 func (p *installationProtocol) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
+	p.mu.Lock()
 	for key, values := range p.headers {
 		r.Header[key] = append([]string(nil), values...)
 	}
+	p.mu.Unlock()
+	wire := installationWireRecord{method: r.Method, path: r.URL.Path, dualToken: r.Header.Get("Authorization") != "" && r.Header.Get("X-Tag-Identity-Token") != ""}
+	if r.GetBody != nil {
+		body, bodyErr := r.GetBody()
+		if bodyErr == nil {
+			var message struct{ Method string }
+			_ = json.NewDecoder(body).Decode(&message)
+			wire.rpc = message.Method
+			_ = body.Close()
+		}
+	}
 	response, err := p.base.RoundTrip(r)
 	p.mu.Lock()
+	if response != nil {
+		wire.status = response.StatusCode
+	}
+	p.wire = append(p.wire, wire)
 	if r.URL.Path == "/message" {
 		p.path = r.URL.RequestURI()
 		p.id = r.URL.Query().Get("sessionId")
@@ -785,7 +851,7 @@ func installationHistory(t *testing.T, p *installationProcess, protocol *install
 }
 
 func TestInstallationE2E(t *testing.T) {
-	multi, legacyIdentity := installationExamples(t)
+	multi, legacyIdentity, _ := installationExamples(t)
 	identityAt := strings.Index(multi, "identity:\n")
 	if identityAt < 0 {
 		t.Fatal("missing root business configuration")
@@ -908,7 +974,7 @@ func TestInstallationE2E(t *testing.T) {
 }
 
 func TestInstallationE2ECredentialSources(t *testing.T) {
-	multi, legacy := installationExamples(t)
+	multi, legacy, _ := installationExamples(t)
 	identityAt := strings.Index(multi, "identity:\n")
 	if identityAt < 0 {
 		t.Fatal("missing root business configuration")
@@ -978,7 +1044,7 @@ func TestInstallationE2ECredentialSources(t *testing.T) {
 }
 
 func TestInstallationE2ELegacyJWTAndHistory(t *testing.T) {
-	multi, legacy := installationExamples(t)
+	multi, legacy, _ := installationExamples(t)
 	identityAt := strings.Index(multi, "identity:\n")
 	if identityAt < 0 {
 		t.Fatal("missing root business configuration")
@@ -1059,7 +1125,7 @@ func TestInstallationE2ELegacyJWTAndHistory(t *testing.T) {
 }
 
 func TestInstallationE2ERootDefaults(t *testing.T) {
-	multi, _ := installationExamples(t)
+	multi, _, _ := installationExamples(t)
 	configured := strings.Replace(multi, `custom_agent_id: ""`, `custom_agent_id: "installation-root-agent"`, 1)
 	configured = strings.Replace(configured, `mode: ""`, `mode: pro`, 1)
 	f := newInstallationFixture(t, false)
@@ -1085,7 +1151,7 @@ func TestInstallationE2ERootDefaults(t *testing.T) {
 }
 
 func TestInstallationE2ESTSFailureDiagnostics(t *testing.T) {
-	multi, _ := installationExamples(t)
+	multi, _, _ := installationExamples(t)
 	f := newInstallationFixture(t, false)
 	original := f.server.Config.Handler
 	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1139,6 +1205,295 @@ func TestInstallationE2ESTSFailureDiagnostics(t *testing.T) {
 	}
 }
 
+// Keys are generated solely for local fixtures; no real Feishu or cloud credentials are used.
+func installationTAGKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func installationTAGPublish(t *testing.T, f *installationFixture, keys map[string]*rsa.PrivateKey) {
+	t.Helper()
+	var public []map[string]any
+	for kid, key := range keys {
+		public = append(public, map[string]any{
+			"kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig", "key_ops": []string{"verify"},
+			"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+		})
+	}
+	encoded, err := json.Marshal(map[string]any{"keys": public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.jwks = encoded
+	f.mu.Unlock()
+}
+
+func installationTAGClaims(sub, user string, lifetime time.Duration) jwt.MapClaims {
+	now := time.Now().Unix()
+	return jwt.MapClaims{
+		"iss": "https://ai.feishu.cn", "aud": installationTAGAudience, "sub": sub,
+		"iat": now, "nbf": now - 1, "exp": now + int64(lifetime/time.Second),
+		"jti": fmt.Sprintf("synthetic-%d", time.Now().UnixNano()), "lark_user_id": user,
+	}
+}
+
+func installationTAGHeaders(t *testing.T, p *installationProcess, key *rsa.PrivateKey, kid string, claims jwt.MapClaims, platform string) http.Header {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["typ"], token.Header["kid"] = "tag-identity+jwt", kid
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.secrets = append(p.secrets, signed)
+	return http.Header{"Authorization": {"Bearer " + platform}, "X-Tag-Identity-Token": {signed}}
+}
+
+func installationTAGPrincipal(party, sub, user string) string {
+	parts := strings.Split(sub, "/")
+	encoded, _ := json.Marshal([]string{"principal-v3", "production", party, "tag_jwt", parts[4], parts[6], "user_id", user})
+	return fmt.Sprintf("%x", sha256.Sum256(encoded))
+}
+
+func installationTAGWire(t *testing.T, protocol *installationProtocol, kind string) {
+	t.Helper()
+	protocol.mu.Lock()
+	records := append([]installationWireRecord(nil), protocol.wire...)
+	protocol.mu.Unlock()
+	seen := make(map[string]bool)
+	for _, record := range records {
+		if !record.dualToken || record.status < 200 || record.status >= 300 {
+			t.Fatalf("TAG protocol request lacked dual credentials or failed: %s %s %s (%d)", record.method, record.path, record.rpc, record.status)
+		}
+		seen[record.rpc] = true
+		seen[record.method+" "+record.path] = true
+	}
+	for _, method := range []string{"initialize", "notifications/initialized", "tools/list", "tools/call"} {
+		if !seen[method] {
+			t.Errorf("TAG wire did not exercise %s", method)
+		}
+	}
+	if kind == "sse" {
+		if !seen["GET /sse"] || !seen["POST /message"] {
+			t.Error("TAG SSE did not exercise stream and message endpoint")
+		}
+	} else if !seen["DELETE /mcp"] {
+		t.Error("TAG HTTP owner DELETE was not successful")
+	}
+}
+
+type installationTAGDenial struct {
+	name    string
+	headers http.Header
+	status  int
+}
+
+func TestInstallationTAGE2E(t *testing.T) {
+	_, _, example := installationExamples(t)
+	for _, kind := range []string{"streamable-http", "sse"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newInstallationFixture(t, false)
+			key, renewedKey, badKey := installationTAGKey(t), installationTAGKey(t), installationTAGKey(t)
+			// Both public keys are trusted initially: exercise key/expiry renewal without waiting 300 seconds or bypassing JWKS TTL.
+			installationTAGPublish(t, f, map[string]*rsa.PrivateKey{"primary": key, "renewed": renewedKey})
+			otherTenant := "wimse://ai.feishu.cn/tenant/other-tenant/agent/installation-agent"
+			otherAgent := "wimse://ai.feishu.cn/tenant/installation-tenant/agent/other-agent"
+			configuration := strings.Replace(example,
+				`            - "wimse://ai.feishu.cn/tenant/<tenant-id>/agent/<agent-id>"`,
+				`            - "wimse://ai.feishu.cn/tenant/<tenant-id>/agent/<agent-id>"`+"\n            - \""+otherTenant+"\"\n            - \""+otherAgent+"\"", 1)
+			profileAt := strings.Index(configuration, "    feishu_tag:\n")
+			if profileAt < 0 {
+				t.Fatal("missing reviewed TAG profile")
+			}
+			second := strings.NewReplacer("    feishu_tag:\n", "    feishu_second:\n", "FEISHU_MCP_TOKEN", "FEISHU_SECOND_MCP_TOKEN", "session_name_prefix: feishu", "session_name_prefix: second").Replace(configuration[profileAt:])
+			configuration += second
+			p := startInstallationProcess(t, f, kind, configuration, false)
+			good := installationTAGHeaders(t, p, key, "primary", installationTAGClaims(installationTAGSubject, "tag-user", 120*time.Second), installationTAGToken)
+			entry, method, body := "/mcp", "POST", installationInitialize
+			if kind == "sse" {
+				entry, method, body = "/sse", "GET", ""
+			}
+			var invalid []installationTAGDenial
+			for _, name := range []string{"missing-platform-token", "wrong-platform-token", "missing-tag-jwt", "empty-tag-jwt", "malformed-tag-jwt"} {
+				h := good.Clone()
+				switch name {
+				case "missing-platform-token":
+					h.Del("Authorization")
+				case "wrong-platform-token":
+					h.Set("Authorization", "Bearer synthetic-wrong-token")
+				case "missing-tag-jwt":
+					h.Del("X-Tag-Identity-Token")
+				case "empty-tag-jwt":
+					h.Set("X-Tag-Identity-Token", "")
+				case "malformed-tag-jwt":
+					h.Set("X-Tag-Identity-Token", "invalid-jwt")
+				}
+				invalid = append(invalid, installationTAGDenial{name, h, 401})
+			}
+			for _, name := range []string{"bad-signature", "unknown-kid", "invalid-audience", "audience-trailing-slash", "invalid-sub", "unauthorized-full-sub", "missing-employee", "email-not-employee", "missing-nbf", "missing-iat", "missing-exp", "missing-jti", "expired", "future-nbf", "overlong-lifetime"} {
+				claims := installationTAGClaims(installationTAGSubject, "tag-user", 120*time.Second)
+				signingKey, kid, status := key, "primary", 401
+				switch name {
+				case "bad-signature":
+					signingKey = badKey
+				case "unknown-kid":
+					kid = "unknown"
+				case "invalid-audience":
+					claims["aud"] = "https://mcp.installation.invalid/other"
+				case "audience-trailing-slash":
+					claims["aud"] = installationTAGAudience + "/"
+				case "invalid-sub":
+					claims["sub"] = "installation-agent"
+				case "unauthorized-full-sub":
+					claims["sub"], status = "wimse://ai.feishu.cn/tenant/unknown-tenant/agent/installation-agent", 403
+				case "missing-employee":
+					delete(claims, "lark_user_id")
+				case "email-not-employee":
+					delete(claims, "lark_user_id")
+					claims["lark_user_email"], claims["user_id"] = "fixture@example.invalid", "tag-user"
+				case "missing-nbf":
+					delete(claims, "nbf")
+				case "missing-iat":
+					delete(claims, "iat")
+				case "missing-exp":
+					delete(claims, "exp")
+				case "missing-jti":
+					delete(claims, "jti")
+				case "expired":
+					claims["iat"], claims["nbf"], claims["exp"] = time.Now().Add(-120*time.Second).Unix(), time.Now().Add(-121*time.Second).Unix(), time.Now().Add(-time.Second).Unix()
+				case "future-nbf":
+					claims["nbf"] = time.Now().Add(time.Minute).Unix()
+				case "overlong-lifetime":
+					claims["exp"] = claims["iat"].(int64) + 301
+				}
+				invalid = append(invalid, installationTAGDenial{name, installationTAGHeaders(t, p, signingKey, kid, claims, installationTAGToken), status})
+			}
+			// Denials must be before any Tenant/STS or Data Agent initialization.
+			for _, tc := range invalid {
+				if !t.Run("preflight/"+tc.name, func(t *testing.T) { installationReject(t, p, f, tc.headers, method, entry, "", body, tc.status) }) {
+					return
+				}
+			}
+			if len(f.snapshot()) != 0 {
+				t.Fatal("TAG preflight reached cloud mock")
+			}
+			var owner *installationProtocol
+			// Registered before client cleanup so wire assertions include its real HTTP DELETE.
+			t.Cleanup(func() {
+				if owner != nil {
+					installationTAGWire(t, owner, kind)
+				}
+			})
+			owner = installationConnect(t, p, good)
+			path, sid := owner.route()
+			cross := []struct{ name, party, sub, user, platform string }{
+				{"user", "feishu_tag", installationTAGSubject, "other-user", installationTAGToken},
+				{"tenant", "feishu_tag", otherTenant, "tag-user", installationTAGToken},
+				{"agent", "feishu_tag", otherAgent, "tag-user", installationTAGToken},
+				{"access-party", "feishu_second", installationTAGSubject, "tag-user", installationTAGOtherToken},
+			}
+			for _, tc := range cross {
+				h := installationTAGHeaders(t, p, key, "primary", installationTAGClaims(tc.sub, tc.user, 180*time.Second), tc.platform)
+				if !t.Run("cross-session/"+tc.name, func(t *testing.T) {
+					for _, payload := range []string{installationInitialize, installationNotification, installationToolsList, installationToolCall} {
+						installationReject(t, p, f, h, "POST", path, sid, payload, 404)
+					}
+					if kind == "streamable-http" {
+						for _, method := range []string{"GET", "DELETE"} {
+							installationReject(t, p, f, h, method, path, sid, "", 404)
+						}
+					} else {
+						installationReject(t, p, f, h, "GET", "/sse?sessionId="+sid, "", "", 404)
+					}
+				}) {
+					return
+				}
+			}
+			// Every protocol method re-authenticates; none may rely only on initialize.
+			for _, tc := range invalid {
+				if !t.Run("live-session/"+tc.name, func(t *testing.T) {
+					for _, payload := range []string{installationNotification, installationToolsList, installationToolCall} {
+						installationReject(t, p, f, tc.headers, "POST", path, sid, payload, tc.status)
+					}
+					if kind == "streamable-http" {
+						for _, method := range []string{"GET", "DELETE"} {
+							installationReject(t, p, f, tc.headers, method, path, sid, "", tc.status)
+						}
+					} else {
+						installationReject(t, p, f, tc.headers, "GET", "/sse", "", "", tc.status)
+					}
+				}) {
+					return
+				}
+			}
+			before := len(f.snapshot())
+			installationReadOnly(t, p, owner) // Original owner still succeeds after every denial.
+			records := f.snapshot()[before:]
+			if len(records) != 2 || records[0].Action != "AssumeRole" || records[0].Params.Get("RoleArn") != installationRole || records[0].Params.Get("RoleSessionName") != "feishu-tag-user" || records[1].Action != "ListDataAgentWorkspace" {
+				t.Fatal("TAG authentication did not reach SDK STS audit/shared-role and local Data Agent result")
+			}
+			id := installationBusiness(t, p, f, owner, false)
+			principal := installationTAGPrincipal("feishu_tag", installationTAGSubject, "tag-user")
+			installationHistory(t, p, owner, principal, 3, []string{id})
+			// New signature key, expiry and chat context keep the same protocol, Tenant and history.
+			claims := installationTAGClaims(installationTAGSubject, "tag-user", 240*time.Second)
+			claims["lark_user_email"], claims["lark_chat_type"], claims["lark_user_attended"] = "renewed@example.invalid", "none", false
+			renewed := installationTAGHeaders(t, p, renewedKey, "renewed", claims, installationTAGToken)
+			owner.mu.Lock()
+			owner.headers = renewed.Clone()
+			owner.mu.Unlock()
+			before = len(f.snapshot())
+			installationReadOnly(t, p, owner)
+			installationHistory(t, p, owner, principal, 3, []string{id})
+			if records := f.snapshot()[before:]; len(records) != 1 || records[0].Action != "ListDataAgentWorkspace" {
+				t.Fatal("TAG renewal changed Tenant or re-assumed role")
+			}
+			_, renewedSID := owner.route()
+			if renewedSID != sid {
+				t.Fatal("TAG renewal replaced live protocol session")
+			}
+			// Other authenticated scopes really have distinct Tenant/STS/history roots, not just failed auth.
+			for _, tc := range cross {
+				if !t.Run("independent-owner/"+tc.name, func(t *testing.T) {
+					h := installationTAGHeaders(t, p, key, "primary", installationTAGClaims(tc.sub, tc.user, 180*time.Second), tc.platform)
+					protocol := installationConnect(t, p, h)
+					before := len(f.snapshot())
+					installationReadOnly(t, p, protocol)
+					records := f.snapshot()[before:]
+					prefix := "feishu"
+					if tc.party == "feishu_second" {
+						prefix = "second"
+					}
+					if len(records) != 2 || records[0].Action != "AssumeRole" || records[0].Params.Get("RoleArn") != installationRole || records[0].Params.Get("RoleSessionName") != prefix+"-"+tc.user {
+						t.Fatal("TAG isolated scope did not use its own audit session and shared role")
+					}
+					installationHistory(t, p, protocol, installationTAGPrincipal(tc.party, tc.sub, tc.user), 3, nil)
+					before = len(f.snapshot())
+					installationCall(t, p, protocol, "data_agent_result", map[string]any{"session_id": id}, true)
+					if len(f.snapshot()) != before {
+						t.Fatal("TAG cross-scope local history lookup reached upstream")
+					}
+				}) {
+					return
+				}
+			}
+			installationHistory(t, p, owner, principal, 3, []string{id})
+			f.mu.Lock()
+			jwksRequests := f.jwksRequests
+			f.mu.Unlock()
+			if jwksRequests != 2 {
+				t.Fatalf("expected one TLS JWKS fetch per selected access party, got %d", jwksRequests)
+			}
+		})
+	}
+}
+
 func TestInstallationOutboundIsolation(t *testing.T) {
 	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	defer fixture.Close()
@@ -1155,6 +1510,11 @@ func TestInstallationOutboundIsolation(t *testing.T) {
 		t.Fatalf("fixture CA verification failed: %v", err)
 	}
 	_ = response.Body.Close()
+	response, err = client.Get(fixture.URL + installationTAGJWKSPath)
+	if err != nil {
+		t.Fatalf("fixture JWKS path failed TLS verification: %v", err)
+	}
+	_ = response.Body.Close()
 	if transport.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("TLS verification must not be disabled")
 	}
@@ -1166,7 +1526,7 @@ func TestInstallationOutboundIsolation(t *testing.T) {
 		return nil, fmt.Errorf("unexpected dial")
 	}
 	client.Transport = cloned
-	for _, target := range []string{"https://sts.aliyuncs.com/", "https://127.0.0.1:1/", "http://" + address + "/", "https://169.254.169.254/"} {
+	for _, target := range []string{"https://sts.aliyuncs.com/", "https://ai.feishu.cn/tag/jwks", "https://127.0.0.1:1/", "http://" + address + "/", "https://169.254.169.254/", fixture.URL + "/tag/unknown", fixture.URL + "/tag/jwks/", fixture.URL + "/tag/%6awks"} {
 		if response, err := client.Get(target); err == nil {
 			_ = response.Body.Close()
 			t.Fatalf("non-fixture destination was accepted: %s", target)

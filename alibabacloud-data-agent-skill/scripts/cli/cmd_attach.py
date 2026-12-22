@@ -6,19 +6,14 @@ Created: 2026-03-04
 
 import argparse
 import json
-import os
-import subprocess
 import sys
-from pathlib import Path
 from typing import Optional
 
-from cli.streaming import _stream_response, StreamState, _print_event
+from cli.streaming import _stream_response
 from cli.cmd_db import _db_attach
-from cli.log_handler import StructuredLogHandler
-# from cli.notify import push_notification
-from cli.worker_utils import is_worker_process, setup_async_worker, handle_worker_completion, build_send_options
-from cli.streaming_utils import run_worker_with_handler, execute_single_query
-from cli.worker_lock import check_worker_lock, write_worker_pid, acquire_worker_lock, release_worker_lock
+from cli.log_handler import StructuredLogHandler, open_private_file, session_path
+from cli.worker_utils import is_worker_process, setup_async_worker, build_send_options
+from cli.streaming_utils import run_worker_with_handler
 from data_agent import (
     DataAgentConfig,
     DataAgentClient,
@@ -67,7 +62,7 @@ def _post_query_state(client, sse_client, file_manager, session, output_mode) ->
 def cmd_attach(args: argparse.Namespace) -> None:
     """Connect to an existing session for continuing analysis or confirming plan."""
     session_id = args.session_id
-    is_worker = os.environ.get("DATA_AGENT_ASYNC_WORKER") == "1"
+    is_worker = is_worker_process()
     async_run = getattr(args, "async_run", True)
 
     # Initialize components
@@ -86,8 +81,8 @@ def cmd_attach(args: argparse.Namespace) -> None:
         print(f"Connecting to session: {session_id}")
         try:
             session = client.describe_session(session_id=session_id)
-        except Exception as e:
-            print(f"Error: Failed to connect to session: {e}", file=sys.stderr)
+        except Exception:
+            print("Error: Failed to connect to session. Check the session ID and credentials.", file=sys.stderr)
             sys.exit(1)
 
         # Manually create a temporary session object to pass to the common utility
@@ -106,7 +101,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
         def attach_query_executor(message_handler, session, args):
             message_handler.set_send_options(build_send_options(args))
             output_mode = getattr(args, "output", "summary")
-            session_dir = Path(f"sessions/{session.session_id}")
+            session_dir = session_path(session.session_id)
 
             query = args.query
 
@@ -132,8 +127,8 @@ def cmd_attach(args: argparse.Namespace) -> None:
                         )
                         need_confirm = need_confirm or waiting
                         task_failed = task_failed or failure
-                    except Exception as e:
-                        print(f"[Worker] Post-query status check failed: {e}", flush=True)
+                    except Exception:
+                        print("[Worker] Post-query status check failed.", flush=True)
 
                 # Determine final status
                 if task_failed:
@@ -150,9 +145,9 @@ def cmd_attach(args: argparse.Namespace) -> None:
                 if task_failed:
                     result_payload["error"] = task_failed
 
-                with open(session_dir / "status.txt", "w", encoding="utf-8") as f:
+                with open_private_file(session_dir / "status.txt", "w") as f:
                     f.write(final_status)
-                with open(session_dir / "result.json", "w", encoding="utf-8") as f:
+                with open_private_file(session_dir / "result.json", "w") as f:
                     json.dump(result_payload, f, ensure_ascii=False, indent=2)
 
                 return got_content, need_confirm, task_failed
@@ -194,9 +189,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
                 print(f"Initial session check - agent: '{session.agent_id}', status: {session.status.value}")
 
             except Exception as e:
-                # This could be an authentication error or the session doesn't exist
-                print(f"Error connecting to session: {e}", file=sys.stderr)
-                print(f"This could be due to invalid credentials or the session doesn't exist.", file=sys.stderr)
+                print("Error connecting to session. Check the session ID and credentials.", file=sys.stderr)
 
                 # If it's an authentication error, we should exit immediately
                 from data_agent.exceptions import AuthenticationError
@@ -239,7 +232,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
                                 break
 
                         except Exception as api_error:
-                            print(f"Check session retry failed: {api_error}", file=sys.stderr)
+                            print("Could not refresh the session status.", file=sys.stderr)
                             from data_agent.exceptions import AuthenticationError
                             if isinstance(api_error, AuthenticationError):
                                 print(f"Authentication failed. Please check your credentials in .env file.", file=sys.stderr)
@@ -275,12 +268,12 @@ def cmd_attach(args: argparse.Namespace) -> None:
                 rid = f", request_id: {session.request_id}" if session.request_id else ""
                 print(f"Session ready: {session.session_id} (status: {session.status.value}{rid})")
 
-        except Exception as e:
-            print(f"Error: Failed to connect to session: {e}", file=sys.stderr)
+        except Exception:
+            print("Error: Failed to connect to session. Check the session ID and credentials.", file=sys.stderr)
             sys.exit(1)
 
         output_mode = getattr(args, "output", "summary")
-        session_dir = Path(f"sessions/{session.session_id}")
+        session_dir = session_path(session.session_id)
 
         # Create process log handler for attach command
         with StructuredLogHandler(session_dir, log_prefix="process") as log_handler:
@@ -347,10 +340,11 @@ def cmd_attach(args: argparse.Namespace) -> None:
                                 print(f"     python3 scripts/data_agent_cli.py attach --session-id {session.session_id} -q 'modify the plan'")
                         except Exception:
                             pass
-                except Exception as e:
-                    error_msg = f"Request failed: {e}"
-                    print(error_msg)
+                except Exception:
+                    error_msg = "Request failed. Check the session status before retrying."
+                    print(error_msg, file=sys.stderr)
                     log_handler.write_both(error_msg + "\n")
+                    sys.exit(1)
             else:
                 from_start = getattr(args, "from_start", False)
                 checkpoint = getattr(args, "checkpoint", None)
@@ -371,8 +365,8 @@ def cmd_attach(args: argparse.Namespace) -> None:
                         else:
                             print(f"Error: Could not retrieve agent ID for session {session_id}. Session may not exist.", file=sys.stderr)
                             sys.exit(1)
-                    except Exception as e:
-                        print(f"Error retrieving session info: {e}", file=sys.stderr)
+                    except Exception:
+                        print("Error: Could not refresh the session information.", file=sys.stderr)
                         sys.exit(1)
 
                 # Final check before calling _db_attach
@@ -381,4 +375,5 @@ def cmd_attach(args: argparse.Namespace) -> None:
                     print(f"The session might not exist or may be corrupted.", file=sys.stderr)
                     sys.exit(1)
 
-                _db_attach(sse_client, file_manager, session, from_start=from_start, checkpoint=checkpoint, output_mode=output_mode)
+                if _db_attach(sse_client, file_manager, session, from_start=from_start, checkpoint=checkpoint, output_mode=output_mode):
+                    sys.exit(1)

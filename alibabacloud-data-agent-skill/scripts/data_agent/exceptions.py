@@ -4,7 +4,22 @@ Author: Tinker
 Created: 2026-03-01
 """
 
+import re
 from typing import Optional
+
+
+def upstream_identifier(value: object) -> Optional[str]:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", value):
+        return value
+    return None
+
+
+def http_failure_message(operation: str, status: Optional[int] = None) -> str:
+    if isinstance(status, int):
+        if 300 <= status < 400:
+            return f"{operation}: redirect refused (HTTP {status})."
+        return f"{operation} failed (HTTP {status})."
+    return f"{operation} failed due to a network error."
 
 
 class DataAgentException(Exception):

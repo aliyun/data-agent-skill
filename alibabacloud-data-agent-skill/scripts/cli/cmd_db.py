@@ -11,7 +11,6 @@ Created: 2026-03-04
 
 import argparse
 import sys
-import os
 import json
 from pathlib import Path
 from typing import Optional
@@ -21,6 +20,8 @@ from cli.worker_utils import is_worker_process, setup_async_worker, build_send_o
 from cli.streaming_utils import run_worker_with_handler
 from cli.streaming import _stream_response, _finalize_stream, StreamState, _print_event, _stream_existing_response
 from cli.cmd_send import start_session_with_message
+from cli.cmd_reports import _download_report
+from cli.log_handler import open_private_file, session_path
 from data_agent import (
     DataAgentConfig,
     DataAgentClient,
@@ -52,7 +53,7 @@ def _db_attach(
     data-preparation failure notice), or None when no failure was seen.
     """
     session_id = session.session_id
-    session_dir = Path(f"sessions/{session_id}")
+    session_dir = session_path(session_id)
 
     if checkpoint is None:
         checkpoint = 0 if from_start else None
@@ -87,6 +88,8 @@ def _db_attach(
     print("Press Ctrl+C to detach.")
     print("\n---\n")
 
+    from cli.streaming import init_structured_logging, close_structured_logging
+
     got_content = False
     last_checkpoint = checkpoint if checkpoint else 0
     last_progress_time = 0
@@ -102,7 +105,6 @@ def _db_attach(
 
     try:
         # Initialize structured logging for attach mode
-        from cli.streaming import init_structured_logging, close_structured_logging
         init_structured_logging(session_dir)
 
         for event in sse_client.stream_chat_content(
@@ -114,7 +116,7 @@ def _db_attach(
                 break
 
             # Track checkpoint progress (only in detail/raw mode)
-            if output_mode != "summary" and event.checkpoint is not None and event.checkpoint > last_checkpoint:
+            if state.output_mode != "summary" and event.checkpoint is not None and event.checkpoint > last_checkpoint:
                 current_time = time.time()
                 # Show checkpoint progress every 30 seconds or every 50 checkpoints
                 if current_time - last_progress_time >= 30 or event.checkpoint - last_checkpoint >= 50:
@@ -126,23 +128,16 @@ def _db_attach(
             if c:
                 got_content = True
 
+        _finalize_stream(state)
     except KeyboardInterrupt:
         print("\n\nDetached.")
         return
-    except Exception as e:
-        # Extract request_id from HTTP error response if available
-        request_id = ""
-        resp = getattr(e, "response", None)
-        if resp is not None:
-            request_id = resp.headers.get("x-acs-request-id", "")
-        rid_str = f" (Request-Id: {request_id})" if request_id else ""
-        print(f"\nError: {e}{rid_str}", file=sys.stderr)
-        return
+    except Exception:
+        failure = "Could not monitor the session. Check the session status before retrying."
+        print(f"\nError: {failure}", file=sys.stderr)
+        return failure
     finally:
-        # Close structured logging
         close_structured_logging()
-
-    _finalize_stream(state)
     if state.got_content:
         got_content = True
 
@@ -160,23 +155,19 @@ def _db_attach(
     for category in ("WebReport", "TextReport", "DefaultArtifact"):
         try:
             files = file_manager.list_files(session_id, file_category=category)
-        except Exception as e:
-            print(f"  Warning: could not list {category}: {e}", file=sys.stderr)
+        except Exception:
+            print(f"  Warning: could not list {category} files.", file=sys.stderr)
             continue
-        if not files:
-            continue
-        report_dir.mkdir(parents=True, exist_ok=True)
-        for rf in files:
+        for rf in files or []:
             if not rf.download_url:
-                print(f"  Skipping {rf.filename} ({category}): no download URL")
+                print(f"  Skipping a {category} file: no download URL")
                 continue
-            save_path = report_dir / (rf.filename or f"{rf.file_id}.bin")
             try:
-                file_manager.download_from_url(rf.download_url, str(save_path))
+                save_path = _download_report(file_manager, rf, report_dir)
                 print(f"  [{category}] saved \u2192 {save_path.resolve()}")
                 total_reports += 1
-            except Exception as e:
-                print(f"  Failed to download {rf.filename} ({category}): {e}", file=sys.stderr)
+            except Exception:
+                print(f"  Failed to download a {category} file.", file=sys.stderr)
 
     if total_reports == 0:
         print("  No report files found for this session.")
@@ -316,7 +307,7 @@ def cmd_db(args: argparse.Namespace) -> None:
         def db_query_executor(message_handler, session, args):
             message_handler.set_send_options(followup_options)
             output_mode = getattr(args, "output", "summary")
-            session_dir = Path(f"sessions/{session.session_id}")
+            session_dir = session_path(session.session_id)
 
             got_content, need_confirm, task_failed = _consume_first_response(
                 client, session, output_mode, session_dir
@@ -355,33 +346,19 @@ def cmd_db(args: argparse.Namespace) -> None:
 
     # Execute query
     output_mode = getattr(args, "output", "summary")
-    session_dir = Path(f"sessions/{session.session_id}")
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = session_path(session.session_id)
 
-    # Initialize structured logging for sync mode
-    from cli.streaming import init_structured_logging, close_structured_logging
-    init_structured_logging(session_dir)
-
-    try:
-        # Consume the response of the direct-sent first message, then run any
-        # remaining preset queries.
-        got_content, need_confirm, task_failed = _consume_first_response(
-            client, session, output_mode, session_dir
+    # Consume the first response, then run any remaining preset queries.
+    _, need_confirm, task_failed = _consume_first_response(client, session, output_mode, session_dir)
+    if not need_confirm and not task_failed and queries[1:]:
+        _, need_confirm, task_failed, _ = _db_batch(
+            message_handler, session, queries[1:], output_mode=output_mode, output_dir=session_dir
         )
-        if not need_confirm and not task_failed and queries[1:]:
-            _, _, tf, _ = _db_batch(message_handler, session, queries[1:], output_mode=output_mode, output_dir=session_dir)
-            task_failed = task_failed or tf
-    finally:
-        close_structured_logging()
 
-    # Write result status
+    result = {"status": "waiting_input" if need_confirm else "completed"}
     if task_failed:
-        with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-            json.dump({"status": "failed", "error": task_failed}, f, ensure_ascii=False)
+        result = {"status": "failed", "error": task_failed}
+    with open_private_file(session_dir / "result.json", "w") as f:
+        json.dump(result, f, ensure_ascii=False)
+    if task_failed:
         sys.exit(1)
-    if need_confirm:
-        with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-            json.dump({"status": "waiting_input"}, f)
-        return
-    with open(session_dir / "result.json", "w", encoding="utf-8") as f:
-        json.dump({"status": "completed"}, f)

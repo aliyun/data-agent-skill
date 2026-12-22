@@ -82,8 +82,8 @@ log:
   enabled: false
   file: ~/.data-agent/server.log
   max_bytes: 67108864            # 64 MiB; must be positive
-  # basic: tool, verified caller, outcome, duration; full adds redacted arguments
-  # for OLD tools (may include business questions); use only for diagnostics.
+  # basic: tool, verified caller, outcome, duration; full adds only allowlisted
+  # control flags and enum values for non-gateway tools.
   # off: no per-call logging. Empty: basic remotely, off under stdio.
   # Request logs use single-line escaping and output budgets. Gateway full still
   # excludes parameters, returned data and raw errors; never log credentials.
@@ -105,6 +105,7 @@ log:
 # require_identity=true and a valid platform token (legacy: identity.auth_token).
 # 多接入替换整个 identity 段，不要在本段追加 agents/default_role 或混用旧字段。
 # 完整示例：../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#multi-agent-access
+# TAG 完整配置见同文档 #feishu-tag 与 SPEC_FEISHU_TAG_AUTH.md，不放入旧 identity.jwt。
 # 多接入用 identity.default_role.role_arn + identity.agents.<id>；没有 groups、
 # role_bindings、session_defaults；所有已验证用户共用角色，无逐用户 ACL。
 # workspace_id/custom_agent_id/mode 仅根级；上游须提供稳定可信用户身份。

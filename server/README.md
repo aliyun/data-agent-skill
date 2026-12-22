@@ -50,6 +50,14 @@ MCP_TRANSPORT=streamable-http MCP_PORT=61026 \
 
 两种配置不能混用。所有远程协议请求均需鉴权；token 留在可信上游，用户 Header 由上游认证后覆盖，无效 JWT 不降级。多接入没有用户白名单或逐用户角色映射，**本地隔离不等于云端权限隔离**；v2/v3 和 Header/JWT 历史不自动合并。配置变更需重启，详见[完整配置](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#multi-agent-access)及[设计说明](SPEC_MULTI_AGENT_AUTH.md)。
 
+### 飞书 TAG
+
+TAG 是多接入中的独立 `jwt.provider: feishu_tag`，不是旧 HS256 或单接入扩展。使用[第三份安装配置](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#feishu-tag)，管理员提供可信 HTTPS JWKS、登记的完整 MCP URL 与完整 sub 精确白名单；保留平台 Bearer token，同时启用 TAG JWT 身份传递。管理员连接并共享 token，员工无需配置；飞书认证类型不能选“自托管”。
+
+所有 HTTP/SSE 方法均校验双凭证，签名 `lark_user_id` 必需，无 Header/邮箱降级。未知 provider 启动拒绝，未授权完整 sub 返回 403；共享角色与 RoleSessionName 不能代替逐员工云 ACL。协议/历史按接入方、tenant、agent、员工和 `tag_jwt` 隔离，短期 JWT 续期不改变主体，过期协议会话不可复活。推荐 user_id 审计；缓存 STS 审计名固定于首次初始化，邮箱更新不改变 TAG 授权。契约见 [TAG SPEC](SPEC_FEISHU_TAG_AUTH.md)。
+
+本地 TAG E2E 使用真实 main 子进程、合成 RSA JWT、本地 TLS JWKS 与 STS/Data Agent mock，保留真实云出站阻断；不等于真实飞书或 STS。现有单接入配置已另行跑通真实 STS、chinook 分析会话的创建/等待/结果，以及重启后的历史恢复，见 [验证记录](SPEC_FEISHU_TAG_AUTH.md)。TAG 实际平台 JWKS/sub/公开 URL、插件管理授权、全方法双凭证和续期仍未验收，也未证明差异员工资源权限；不据此发布或改变云权限。Python CLI 保持独立不变。
+
 <a id="optional-metadata-gateway"></a>
 ### 可选网关
 
@@ -76,7 +84,7 @@ MCP_TRANSPORT=streamable-http MCP_PORT=61026 \
 - 日志保留当前文件和最多 7 个日期备份，单条超大记录可能超限。每文件一个进程，不叠加外部轮转，两类日志路径不能重叠；用 `tail -F` 跟随轮转。
 - 普通日志新文件为 0600，拒绝符号链接和 POSIX 宽权限已有文件；性能日志不具备同等已有文件检查，路径、所有者和权限需另行检查。
 - 普通文件日志启动失败会退出，运行中写失败回退 stderr；性能采样写失败丢弃该次样本，下周期重试。保留进程 stderr。
-- `full` 可能包含业务问题，仅用于授权诊断。性能 JSON 记录 runtime/process/host/MCP/租户指标，不记录业务参数或凭证。
+- `full` 仅额外记录允许的布尔控制项和枚举值，不记录业务问题、消息、自由文本或链接。性能 JSON 记录 runtime/process/host/MCP/租户指标，不记录业务参数或凭证。
 - 租户初始化失败会记录请求 ID、接入方／主体、目标角色、region、STS endpoint、会话目录与运行 UID；凭证失败额外包含 `credential_stage`、错误类别及可安全提取的 STS Code/RequestId，不输出原始 SDK 错误或凭证。`base_credential` 表示基础凭证失败，`sts_provider_init` 表示角色 provider 构造失败，`sts_assume_role` 表示取角色凭证失败；`reason=storage_ownership` 表示目录校验失败。新增租户上下文日志遵守 `log.requests=off`，客户端错误文案保持不变。
 - 代理读超时应大于等待上限，SSE 关闭缓冲。`timeout` 不等于分析失败；断连、DELETE 或停止本地监控不保证云端任务取消，未知发送结果不得自动重放。
 
@@ -101,6 +109,10 @@ go test -count=1 -v -run '^TestInstallation' .
 ./bin/dacli --url http://127.0.0.1:61026/mcp dbs
 ```
 
-`dacli` 仅支持 Streamable HTTP 和固定 `x-aily-token/user/email/jwt`；`--config` 只读旧 `identity.auth_token`，不加载服务端 `.env`、别名或选择多接入 profile。自定义 Header/Bearer 使用兼容客户端，不能通过删除无效 JWT 绕过拒绝。
+`dacli` 仅支持 Streamable HTTP 和固定 `x-aily-token/user/email/jwt`；`--config` 只读旧 `identity.auth_token`，不加载服务端 `.env`、别名或选择多接入 profile。不支持 TAG 双凭证；自定义 Header/Bearer 使用兼容客户端，不能通过删除无效 JWT 绕过拒绝，也不能用 dacli 代替真实飞书联调。
 
-随后创建授权的只读查询，核对实际结果；需要报告时再确认渲染并检查下载文件。自动化及有界云端测试不能替代生产验收，发布要求见[上线前检查](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#release-checklist)，既有覆盖见[验证记录](SPEC_MULTI_AGENT_AUTH.md#13-验证记录与边界2026-12)。
+随后创建授权的只读查询，核对实际结果、状态与历史；部署方可重启后复核持久化恢复，需要报告时再确认渲染并检查下载文件。
+
+2026-12-15 验证结果：全量 10 个 Go 包、571 个顶层测试通过，无失败或跳过；race、vet 和构建通过，安装子进程端到端重复 3 轮、关键鉴权/隔离/续期重复 5 轮通过。现有单接入还完成真实云端分析的创建、等待、结果、历史及重启恢复；新 TAG 的本地验证不等于真实飞书验收。详情见 [TAG 验证记录](SPEC_FEISHU_TAG_AUTH.md)。
+
+自动化及有界云端测试不能替代生产验收，发布要求见[上线前检查](../alibabacloud-data-agent-mcp-skill/references/INSTALLATION.md#release-checklist)，原多接入覆盖见[验证记录](SPEC_MULTI_AGENT_AUTH.md#13-验证记录与边界2026-12)。

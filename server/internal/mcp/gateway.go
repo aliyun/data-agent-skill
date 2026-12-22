@@ -137,7 +137,7 @@ func (s *Server) withGateway(spec gatewayToolSpec) server.ToolHandlerFunc {
 				envelope.UpstreamRequestID = upstream.RequestID
 			}
 			envelope.Error = failure
-			result, marshalErr := jsonResult(envelope)
+			result, marshalErr := jsonResult(ctx, envelope)
 			if result != nil {
 				result.IsError = true
 			}
@@ -176,7 +176,7 @@ func (s *Server) withGateway(spec gatewayToolSpec) server.ToolHandlerFunc {
 		if spec.paginated {
 			envelope.Pagination = &gatewayPagination{HasMore: result.NextToken != "", NextToken: result.NextToken}
 		}
-		return jsonResult(envelope)
+		return jsonResult(ctx, envelope)
 	}
 }
 

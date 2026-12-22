@@ -1,12 +1,10 @@
 """Common utilities for streaming and session management in Data Agent CLI."""
 
-import os
 import sys
-import json
 from pathlib import Path
-from typing import Tuple, Optional, List
+from typing import Optional, List
 
-from cli.log_handler import StructuredLogHandler
+from cli.log_handler import StructuredLogHandler, open_private_file, session_path
 from cli.worker_lock import acquire_worker_lock, release_worker_lock
 from cli.worker_utils import handle_worker_completion, get_worker_session_details, initialize_components
 from data_agent import SessionManager, MessageHandler, DataSource
@@ -137,25 +135,21 @@ def run_worker_with_handler(
         query_execution_func: Function to execute queries, receives (message_handler, session, args)
             and returns (got_content, need_confirm, task_failed)
     """
-    from cli.worker_lock import acquire_worker_lock, release_worker_lock
-
-    # Get session details from environment
     session_id, agent_id = get_worker_session_details()
-    session_dir = Path(f"sessions/{session_id}")
+    session_dir = session_path(session_id)
 
-    # Redirect stdout to progress.log for worker process
-    log_file_path = session_dir / "progress.log"
-    log_file = open(log_file_path, "a", encoding="utf-8")  # Changed from "w" to "a" to append instead of overwrite
+    # Both streams go to the private session log in background mode.
+    log_file = open_private_file(session_dir / "progress.log", "a")
     _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
-    sys.stdout = log_file
-    sys.stderr = log_file
-
-    print(f"[Worker] Session ID: {session_id}", flush=True)
-    print(f"[Worker] Agent ID: {agent_id}", flush=True)
-    acquire_worker_lock(session_dir)
-
+    sys.stdout = sys.stderr = log_file
+    locked = False
     exit_code = 0
     try:
+        acquire_worker_lock(session_dir)
+        locked = True
+        print(f"[Worker] Session ID: {session_id}", flush=True)
+        print(f"[Worker] Agent ID: {agent_id}", flush=True)
+
         # Initialize components
         _, _, session_manager, message_handler = initialize_components()
 
@@ -204,19 +198,17 @@ def run_worker_with_handler(
     except Exception as e:
         # Handle error
         handle_worker_completion(session_dir, error=e)
-        print(f"Error: {e}", file=sys.stderr, flush=True)
+        print("Error: Worker request failed. Check the session status before retrying.", file=sys.stderr, flush=True)
         exit_code = 1
     finally:
-        release_worker_lock(session_dir)
-        # Close structured logging files
-        from cli.streaming import close_structured_logging
-        close_structured_logging()
-        # Restore the original streams BEFORE closing the file: leaving
-        # sys.stdout/stderr on a closed file makes any later write (including
-        # the interpreter's shutdown flush) raise
-        # "ValueError: I/O operation on closed file".
-        sys.stdout = _orig_stdout
-        sys.stderr = _orig_stderr
-        log_file.close()
+        try:
+            if locked:
+                release_worker_lock(session_dir)
+            from cli.streaming import close_structured_logging
+            close_structured_logging()
+        finally:
+            # Restore streams even if setup or cleanup failed.
+            sys.stdout, sys.stderr = _orig_stdout, _orig_stderr
+            log_file.close()
 
     sys.exit(exit_code)

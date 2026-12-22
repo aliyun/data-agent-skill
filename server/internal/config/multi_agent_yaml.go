@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -48,6 +49,9 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) (err error) {
 				identityFields, err := yamlFields(identity)
 				if err == nil && len(identityFields["default_role"]) != 0 {
 					return errors.New("identity.default_role requires identity.agents")
+				}
+				if err := checkLegacyJWTYAML(identity); err != nil {
+					return err
 				}
 			}
 		}
@@ -133,13 +137,59 @@ func checkAgentYAML(node *yaml.Node) error {
 			return err
 		}
 	}
+	profileFields := fields
 	for _, jwt := range fields["jwt"] {
 		fields, err := agentYAMLFields(jwt, "identity.agents.jwt", map[string]string{
 			"enabled": "!!bool", "secret": "!!str", "secret_env": "!!str", "secrets": "!!seq",
 			"header": "!!str", "token_format": "!!str", "required_claims": "!!map",
+			"provider": "!!str", "tag": "!!map",
 		})
 		if err != nil {
 			return err
+		}
+		provider := JWTProviderHS256
+		for n, value := range fields["provider"] {
+			name := unwrapYAML(value).Value
+			if name != JWTProviderHS256 && name != JWTProviderFeishuTAG {
+				return errors.New("unsupported identity.agents.jwt.provider")
+			}
+			if n != 0 && provider != name {
+				return errors.New("conflicting identity.agents.jwt.provider values")
+			}
+			provider = name
+		}
+		if provider == JWTProviderFeishuTAG {
+			for _, header := range fields["header"] {
+				if !strings.EqualFold(unwrapYAML(header).Value, TAGIdentityHeader) {
+					return errors.New("identity.agents Feishu TAG requires the standard identity header")
+				}
+			}
+			for _, format := range fields["token_format"] {
+				if unwrapYAML(format).Value != "raw" {
+					return errors.New("identity.agents Feishu TAG requires raw JWT token_format")
+				}
+			}
+			for _, headers := range profileFields["headers"] {
+				headerFields, err := yamlFields(headers)
+				if err != nil {
+					return err
+				}
+				if len(headerFields["user"]) != 0 || len(headerFields["email"]) != 0 {
+					return errors.New("identity.agents Feishu TAG must not configure user or email headers")
+				}
+			}
+			for _, name := range []string{"secret", "secret_env", "secrets", "required_claims"} {
+				if len(fields[name]) != 0 {
+					return errors.New("identity.agents Feishu TAG must not contain HMAC keys or required_claims")
+				}
+			}
+		} else if len(fields["tag"]) != 0 {
+			return errors.New("identity.agents HS256 JWT must not contain tag configuration")
+		}
+		for _, tag := range fields["tag"] {
+			if err := checkTAGYAML(tag); err != nil {
+				return err
+			}
 		}
 		if len(fields["secret"]) != 0 && len(fields["secret_env"]) != 0 {
 			return errors.New("identity.agents.jwt.secret and secret_env are mutually exclusive")
@@ -160,6 +210,63 @@ func checkAgentYAML(node *yaml.Node) error {
 			if _, err := agentYAMLFields(claims, "identity.agents.jwt.required_claims", map[string]string{"tenant_id": "!!str", "agent_id": "!!str"}); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func checkTAGYAML(node *yaml.Node) error {
+	fields, err := agentYAMLFields(node, "identity.agents.jwt.tag", map[string]string{
+		"jwks_url": "!!str", "audience": "!!str", "allowed_subjects": "!!seq",
+	})
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{"jwks_url", "audience", "allowed_subjects"} {
+		if len(fields[name]) == 0 {
+			return errors.New("identity.agents.jwt.tag requires jwks_url, audience and allowed_subjects")
+		}
+	}
+	for _, name := range []string{"jwks_url", "audience"} {
+		for _, value := range fields[name] {
+			if !validTAGHTTPSURL(unwrapYAML(value).Value) {
+				return errors.New("identity.agents.jwt.tag requires absolute HTTPS URLs without userinfo or fragments")
+			}
+		}
+	}
+	for _, subjects := range fields["allowed_subjects"] {
+		values := unwrapYAML(subjects).Content
+		if len(values) == 0 {
+			return errors.New("identity.agents.jwt.tag.allowed_subjects must be nonempty")
+		}
+		seen := map[string]bool{}
+		for _, value := range values {
+			value = unwrapYAML(value)
+			if value == nil || value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+				return errors.New("identity.agents.jwt.tag.allowed_subjects requires strings")
+			}
+			if _, _, err := ParseTAGSubject(value.Value); err != nil {
+				return err
+			}
+			if seen[value.Value] {
+				return errors.New("identity.agents.jwt.tag.allowed_subjects must not contain duplicates")
+			}
+			seen[value.Value] = true
+		}
+	}
+	return nil
+}
+
+// Legacy extension fields remain permissive except for the new provider contract.
+func checkLegacyJWTYAML(node *yaml.Node) error {
+	fields, err := yamlFields(node)
+	if err != nil {
+		return nil // Preserve the legacy decoder's handling of non-mappings.
+	}
+	for _, jwt := range fields["jwt"] {
+		jwtFields, err := yamlFields(jwt)
+		if err == nil && (len(jwtFields["provider"]) != 0 || len(jwtFields["tag"]) != 0) {
+			return errors.New("legacy identity.jwt and aily.jwt do not support provider or tag; use identity.agents")
 		}
 	}
 	return nil

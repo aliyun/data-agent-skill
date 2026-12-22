@@ -8,8 +8,9 @@ Created: 2026-03-11
 """
 
 import os
-import signal
 from pathlib import Path
+
+from cli.log_handler import open_private_file
 
 LOCK_FILENAME = "worker.pid"
 
@@ -30,17 +31,17 @@ def check_worker_lock(session_dir: Path) -> int | None:
     Stale lock files (dead PID) are automatically cleaned up.
     """
     lock_file = session_dir / LOCK_FILENAME
-    if not lock_file.exists():
-        return None
-
     try:
-        pid = int(lock_file.read_text().strip())
-    except (ValueError, OSError):
-        # Corrupt lock file — remove it
+        with open_private_file(lock_file, "r") as f:
+            pid = int(f.read(64).strip())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        # Only a validated, CLI-owned lock can be cleaned up.
         lock_file.unlink(missing_ok=True)
         return None
 
-    if _is_pid_alive(pid):
+    if pid > 0 and _is_pid_alive(pid):
         return pid
 
     # Stale lock — process is dead, clean up
@@ -51,22 +52,25 @@ def check_worker_lock(session_dir: Path) -> int | None:
 def acquire_worker_lock(session_dir: Path) -> None:
     """Write the current process PID to the lock file."""
     lock_file = session_dir / LOCK_FILENAME
-    lock_file.write_text(str(os.getpid()))
+    with open_private_file(lock_file, "w") as f:
+        f.write(str(os.getpid()))
 
 
 def release_worker_lock(session_dir: Path) -> None:
     """Remove the lock file if it belongs to the current process."""
     lock_file = session_dir / LOCK_FILENAME
     try:
-        if lock_file.exists():
-            pid = int(lock_file.read_text().strip())
-            if pid == os.getpid():
-                lock_file.unlink(missing_ok=True)
+        with open_private_file(lock_file, "r") as f:
+            pid = int(f.read(64).strip())
+        if pid == os.getpid():
+            lock_file.unlink(missing_ok=True)
     except (ValueError, OSError):
-        lock_file.unlink(missing_ok=True)
+        # Do not remove an unverified file during cleanup.
+        pass
 
 
 def write_worker_pid(session_dir: Path, pid: int) -> None:
     """Write the spawned worker PID to the lock file (called by parent)."""
     lock_file = session_dir / LOCK_FILENAME
-    lock_file.write_text(str(pid))
+    with open_private_file(lock_file, "w") as f:
+        f.write(str(pid))

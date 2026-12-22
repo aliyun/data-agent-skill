@@ -22,6 +22,7 @@ import requests
 import aiohttp
 
 from data_agent.config import DataAgentConfig
+from data_agent.exceptions import ContentFetchError, http_failure_message, upstream_identifier
 
 
 @dataclass
@@ -239,20 +240,13 @@ class SSEClient:
             stream=True,
             timeout=timeout,
             headers=headers,
+            allow_redirects=False,
             json=body,
         ) as response:
-            if not response.ok:
-                request_id = response.headers.get("x-acs-request-id", "")
-                body_preview = ""
-                try:
-                    body_preview = response.text[:500]
-                except Exception:
-                    pass
-                raise requests.exceptions.HTTPError(
-                    f"{response.status_code} {response.reason} for {response.url}"
-                    f"\n  Request-Id: {request_id}"
-                    + (f"\n  Body: {body_preview}" if body_preview else ""),
-                    response=response,
+            if not 200 <= response.status_code < 300:
+                raise ContentFetchError(
+                    http_failure_message("Data Agent stream", response.status_code),
+                    request_id=upstream_identifier(response.headers.get("x-acs-request-id")),
                 )
 
             buffer = ""
@@ -339,19 +333,12 @@ class SSEClient:
             stream=True,
             timeout=timeout,
             headers=headers,
+            allow_redirects=False,
         ) as response:
-            if not response.ok:
-                request_id = response.headers.get("x-acs-request-id", "")
-                body_preview = ""
-                try:
-                    body_preview = response.text[:500]
-                except Exception:
-                    pass
-                raise requests.exceptions.HTTPError(
-                    f"{response.status_code} {response.reason} for {response.url}"
-                    f"\n  Request-Id: {request_id}"
-                    + (f"\n  Body: {body_preview}" if body_preview else ""),
-                    response=response,
+            if not 200 <= response.status_code < 300:
+                raise ContentFetchError(
+                    http_failure_message("Data Agent stream", response.status_code),
+                    request_id=upstream_identifier(response.headers.get("x-acs-request-id")),
                 )
 
             buffer = ""
@@ -437,13 +424,14 @@ class SSEClient:
                     if event.event_type == "SSE_FINISH":
                         return
                 return  # Clean finish without SSE_FINISH
-            except _retryable as exc:
+            except _retryable:
                 retry_count += 1
                 if retry_count > max_retries:
-                    raise
-                wait = min(2 ** retry_count, 30)  # 2s, 4s, 8s … capped at 30s
+                    raise ContentFetchError(http_failure_message("Data Agent stream")) from None
+                wait = min(2 ** retry_count, 30)
                 time.sleep(wait)
-                # Loop continues with updated current_checkpoint
+            except requests.RequestException:
+                raise ContentFetchError(http_failure_message("Data Agent stream")) from None
 
     def _parse_event(self, event_type: str, data_str: str) -> SSEEvent:
         """Parse an SSE event.
@@ -588,9 +576,14 @@ class AsyncSSEClient:
                 url,
                 timeout=aiohttp.ClientTimeout(total=timeout),
                 headers=headers,
+                allow_redirects=False,
                 json=body,
             ) as response:
-                response.raise_for_status()
+                if not 200 <= response.status < 300:
+                    raise ContentFetchError(
+                        http_failure_message("Data Agent stream", response.status),
+                        request_id=upstream_identifier(response.headers.get("x-acs-request-id")),
+                    )
 
                 buffer = ""
                 event_type = ""
@@ -677,8 +670,13 @@ class AsyncSSEClient:
                 url,
                 timeout=aiohttp.ClientTimeout(total=timeout),
                 headers=headers,
+                allow_redirects=False,
             ) as response:
-                response.raise_for_status()
+                if not 200 <= response.status < 300:
+                    raise ContentFetchError(
+                        http_failure_message("Data Agent stream", response.status),
+                        request_id=upstream_identifier(response.headers.get("x-acs-request-id")),
+                    )
 
                 buffer = ""
                 event_type = ""
@@ -768,10 +766,11 @@ class AsyncSSEClient:
             except _retryable:
                 retry_count += 1
                 if retry_count > max_retries:
-                    raise
+                    raise ContentFetchError(http_failure_message("Data Agent stream")) from None
                 wait = min(2 ** retry_count, 30)
                 await asyncio.sleep(wait)
-                # Loop continues with updated current_checkpoint
+            except (aiohttp.ClientError, TimeoutError):
+                raise ContentFetchError(http_failure_message("Data Agent stream")) from None
 
     def _parse_event(self, event_type: str, data_str: str) -> SSEEvent:
         """Parse an SSE event."""

@@ -3,7 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -237,7 +236,7 @@ func TestTenantCredentialFailureCompletionIncludesSafeCause(t *testing.T) {
 		return nil, nil, SessionDefaults{}, dataagent.GatewayCredentialError(cause)
 	})
 	out := captureLog(t, func() {
-		result, err := s.withTenant((*Server).handleListWorkspaces)(context.Background(), callReq("data_agent_list_workspaces", nil))
+		result, err := s.withTenant((*Server).handleListWorkspaces)(remoteToolContext(), callReq("data_agent_list_workspaces", nil))
 		if err != nil || result == nil || !result.IsError || !strings.HasPrefix(resultText(result), "Gateway credentials unavailable.") {
 			t.Fatal("public tool error contract changed")
 		}
@@ -296,7 +295,7 @@ func TestRequestLogVerifiedPrincipal(t *testing.T) {
 }
 
 func TestRequestLogLevels(t *testing.T) {
-	args := map[string]any{"session_id": "sess-1", "query": "how many rows?"}
+	args := map[string]any{"session_id": "sess-1", "query": "how many rows?", "auto_confirm": true, "mode": "pro"}
 
 	t.Run("off", func(t *testing.T) {
 		s := &Server{reqLog: RequestLogOff}
@@ -326,17 +325,14 @@ func TestRequestLogLevels(t *testing.T) {
 		}
 	})
 
-	t.Run("full includes arguments", func(t *testing.T) {
+	t.Run("full includes only safe controls", func(t *testing.T) {
 		s := &Server{reqLog: RequestLogFull}
 		out := captureLog(t, func() {
-			rec := s.startToolCall(context.Background(), callReq("data_agent_status", args))
+			rec := s.startToolCall(context.Background(), callReq("data_agent_create_session", args))
 			rec.finish(mcp.NewToolResultText("ok"), nil)
 		})
-		if !strings.Contains(out, "how many rows?") {
-			t.Errorf("full level should log arguments: %q", out)
-		}
-		if !strings.Contains(out, "sess-1") {
-			t.Errorf("full level should log session_id: %q", out)
+		if !strings.Contains(out, `args={"auto_confirm":true,"mode":"pro"}`) || strings.Contains(out, "how many rows?") || strings.Contains(out, "sess-1") {
+			t.Errorf("full level did not restrict arguments to safe controls: %q", out)
 		}
 	})
 }
@@ -362,29 +358,19 @@ func TestRequestLogNeverContainsIdentityToken(t *testing.T) {
 	}
 }
 
-func TestRequestLogRedactsSensitiveArguments(t *testing.T) {
+func TestRequestLogOmitsNonAllowlistedArguments(t *testing.T) {
 	s := &Server{reqLog: RequestLogFull}
 	out := captureLog(t, func() {
-		rec := s.startToolCall(context.Background(), callReq("probe", map[string]any{
-			"api_key":       "dms-da-abcdef0123456789",
-			"auth_token":    "tok-123",
-			"session_token": "st-456",
-			"password":      "hunter2",
-			"db_name":       "chinook",
+		rec := s.startToolCall(context.Background(), callReq("data_agent_send", map[string]any{
+			"api_key": "synthetic-key", "password": "synthetic-password",
+			"query": "synthetic-query", "message": "synthetic-message", "db_name": "synthetic-db",
+			"tables": "synthetic-tables", "search_key": "synthetic-search", "poll_hint": "synthetic-hint",
+			"file_name": "synthetic-file", "oss_key": "synthetic-object", "session_id": "synthetic-session",
 		}))
 		rec.finish(nil, nil)
 	})
-
-	for _, leak := range []string{"dms-da-abcdef0123456789", "tok-123", "st-456", "hunter2"} {
-		if strings.Contains(out, leak) {
-			t.Errorf("sensitive value leaked: %q in %q", leak, out)
-		}
-	}
-	if !strings.Contains(out, "<redacted>") {
-		t.Errorf("expected redaction marker: %q", out)
-	}
-	if !strings.Contains(out, "chinook") {
-		t.Errorf("non-sensitive argument should survive: %q", out)
+	if !strings.Contains(out, `args={}`) || strings.Contains(out, "synthetic-") {
+		t.Fatalf("unexpected argument content: %q", out)
 	}
 }
 
@@ -506,33 +492,18 @@ func TestRequestLogDoesNotTrustUnverifiedContext(t *testing.T) {
 	}
 }
 
-func TestRequestLogRecursiveRedactionAndBudget(t *testing.T) {
+func TestRequestLogOmitsUnrecognizedControlValuesAndUnknownKeys(t *testing.T) {
 	args := map[string]any{
-		"key\nFORGED\r\x00": map[string]any{
-			"list": []any{map[string]any{"AccessKeyId": "fake-ak", "AccessKeySecret": "fake-sk", "Authorization": "fake-auth"}},
-			"url":  "https://example.invalid/?Signature=fake-signature",
-		},
-		strings.Repeat("x", 300) + "token": "fake-long-key-secret",
+		"mode": "synthetic-free-text", "work_mode": []any{"CHAT"},
+		"auto_confirm":      map[string]any{"value": "synthetic-nested-text"},
+		"key\nFORGED\r\x00": "synthetic-unknown-value", "include_history": "true",
+		"plan_mode": "force", "include_remote": false,
 	}
 	for i := 0; i < 500; i++ {
 		args[fmt.Sprintf("arg-%d", i)] = strings.Repeat("\n", 300)
 	}
-	out := formatArgs(args)
-	if len(out) > maxLoggedArgsLen || strings.ContainsAny(out, "\n\r\x00") {
-		t.Fatalf("log must be bounded and single-line: %d", len(out))
-	}
-	for _, leak := range []string{"fake-ak", "fake-sk", "fake-auth", "fake-signature", "fake-long-key-secret"} {
-		if strings.Contains(out, leak) {
-			t.Fatalf("secret leaked: %s", leak)
-		}
-	}
-	if !json.Valid([]byte(out)) {
-		t.Fatalf("bounded args must remain valid JSON: %q", out)
-	}
-	delete(args, "key\nFORGED\r\x00")
-	out = formatArgs(map[string]any{"nested": []any{map[string]any{"password": "fake-secret", "safe": "kept"}}})
-	if strings.Contains(out, "fake-secret") || !strings.Contains(out, "kept") {
-		t.Fatalf("recursive redaction failed: %q", out)
+	if got := formatArgs(args); got != `{"include_remote":false,"plan_mode":"force"}` {
+		t.Fatalf("allowlist output includes unexpected fields: %q", got)
 	}
 }
 

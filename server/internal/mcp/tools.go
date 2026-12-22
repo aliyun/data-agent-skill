@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path"
@@ -51,10 +52,32 @@ func normalizeMode(mode string) string {
 	}
 }
 
-func jsonResult(v any) (*mcp.CallToolResult, error) {
+// toolFailure is the outbound boundary for errors from the manager and client.
+// Keep the original error for local callers; never format it for HTTP/SSE users.
+func toolFailure(ctx context.Context, message string, err error) *mcp.CallToolResult {
+	if leaseFrom(ctx) == nil {
+		return mcp.NewToolResultError(fmt.Sprintf("%s: %v", message, err))
+	}
+	if errors.Is(err, session.ErrSessionUnavailable) {
+		message = session.ErrSessionUnavailable.Error()
+	}
+	return mcp.NewToolResultError(message)
+}
+
+func sessionErrorMessage(ctx context.Context, state *session.StateSnapshot) string {
+	if leaseFrom(ctx) == nil {
+		return state.ErrorMessage
+	}
+	if state.Status == session.StatusError {
+		return "Data Agent session failed."
+	}
+	return "" // A resumed session can still have stale failure text on disk.
+}
+
+func jsonResult(ctx context.Context, v any) (*mcp.CallToolResult, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
+		return toolFailure(ctx, "marshal error", err), nil
 	}
 	return mcp.NewToolResultText(string(b)), nil
 }
@@ -77,7 +100,7 @@ func addUpstreamRequests(res *mcp.CallToolResult, requests []dataagent.APIReques
 func (s *Server) handleListDatabases(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	dbs, err := s.client.ListDatabases(ctx, argStr(req, "workspace_id"))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list databases: %v", err)), nil
+		return toolFailure(ctx, "failed to list databases", err), nil
 	}
 	type dbEntry struct {
 		DbID               int64  `json:"db_id"`
@@ -98,7 +121,7 @@ func (s *Server) handleListDatabases(ctx context.Context, req mcp.CallToolReques
 			CatalogName:        d.CatalogName,
 		}
 	}
-	return jsonResult(out)
+	return jsonResult(ctx, out)
 }
 
 func (s *Server) handleCreateSession(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -206,11 +229,11 @@ func (s *Server) handleCreateSession(ctx context.Context, req mcp.CallToolReques
 
 	state, err := s.mgr.CreateSession(ctx, opts)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to create session: %v", err)), nil
+		return toolFailure(ctx, "failed to create session", err), nil
 	}
 
 	snapshot := state.Snapshot()
-	return jsonResult(map[string]any{
+	return jsonResult(ctx, map[string]any{
 		"session_id":   snapshot.SessionID,
 		"status":       snapshot.Status,
 		"mode":         snapshot.Mode,
@@ -256,14 +279,14 @@ func (s *Server) handleStatus(ctx context.Context, req mcp.CallToolRequest) (*mc
 		var cur *session.StateSnapshot
 		cur, err = s.mgr.GetStatus(sid)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to get status: %v", err)), nil
+			return toolFailure(ctx, "failed to get status", err), nil
 		}
 		state, changed, err = s.mgr.WaitForChange(ctx, sid, cur.Checkpoint, wait)
 	} else {
 		state, err = s.mgr.GetStatus(sid)
 	}
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to get status: %v", err)), nil
+		return toolFailure(ctx, "failed to get status", err), nil
 	}
 
 	result := map[string]any{
@@ -278,7 +301,7 @@ func (s *Server) handleStatus(ctx context.Context, req mcp.CallToolRequest) (*mc
 		"checkpoint":    state.Checkpoint,
 		"conclusions":   len(state.Conclusions),
 		"artifacts":     state.Artifacts,
-		"error_message": state.ErrorMessage,
+		"error_message": sessionErrorMessage(ctx, state),
 		"updated_at":    state.UpdatedAt,
 	}
 	if longPoll {
@@ -296,7 +319,7 @@ func (s *Server) handleStatus(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if dupWarning != "" {
 		result["warning"] = dupWarning
 	}
-	return jsonResult(result)
+	return jsonResult(ctx, result)
 }
 
 func (s *Server) handleWaitResult(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -322,11 +345,11 @@ func (s *Server) handleWaitResult(ctx context.Context, req mcp.CallToolRequest) 
 		// Duplicate parallel wait — degrade to an immediate snapshot.
 		snap, err := s.mgr.GetStatus(sid)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to wait: %v", err)), nil
+			return toolFailure(ctx, "failed to wait", err), nil
 		}
-		result := waitResultPayload(snap, "duplicate_wait")
+		result := waitResultPayload(ctx, snap, "duplicate_wait")
 		result["warning"] = duplicateWaitWarning
-		return jsonResult(result)
+		return jsonResult(ctx, result)
 	}
 	defer s.waits.exit(ctx, sid)
 
@@ -339,10 +362,10 @@ func (s *Server) handleWaitResult(ctx context.Context, req mcp.CallToolRequest) 
 
 	snap, reason, err := s.mgr.WaitForResult(ctx, sid, timeout)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to wait: %v", err)), nil
+		return toolFailure(ctx, "failed to wait", err), nil
 	}
 
-	result := waitResultPayload(snap, reason)
+	result := waitResultPayload(ctx, snap, reason)
 	if reason == "timeout" || reason == "client_canceled" {
 		// The session is still running: hand the LLM the progress made
 		// during this wait plus an explicit continuation instruction, so
@@ -353,11 +376,11 @@ func (s *Server) handleWaitResult(ctx context.Context, req mcp.CallToolRequest) 
 		}
 		result["next_action"] = "Session still running. Briefly report progress to the user (step_name, checkpoint_delta, new_conclusions), then call data_agent_wait_result again with the same session_id."
 	}
-	return jsonResult(result)
+	return jsonResult(ctx, result)
 }
 
 // waitResultPayload builds the common response body for wait_result outcomes.
-func waitResultPayload(snap *session.StateSnapshot, reason string) map[string]any {
+func waitResultPayload(ctx context.Context, snap *session.StateSnapshot, reason string) map[string]any {
 	return map[string]any{
 		"session_id":     snap.SessionID,
 		"status":         snap.Status,
@@ -372,7 +395,7 @@ func waitResultPayload(snap *session.StateSnapshot, reason string) map[string]an
 		"checkpoint":     snap.Checkpoint,
 		"conclusions":    len(snap.Conclusions),
 		"artifacts":      snap.Artifacts,
-		"error_message":  snap.ErrorMessage,
+		"error_message":  sessionErrorMessage(ctx, snap),
 		"updated_at":     snap.UpdatedAt,
 	}
 }
@@ -392,12 +415,13 @@ func (s *Server) handleWatchSession(ctx context.Context, req mcp.CallToolRequest
 		WorkspaceID: argStr(req, "workspace_id"),
 		Mode:        normalizeMode(argStr(req, "mode")),
 		AutoConfirm: argBool(req, "auto_confirm", true),
+		ResumeOnly:  leaseFrom(ctx) != nil,
 	})
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to watch session: %v", err)), nil
+		return toolFailure(ctx, "failed to watch session", err), nil
 	}
 
-	return jsonResult(map[string]any{
+	return jsonResult(ctx, map[string]any{
 		"session_id":    snap.SessionID,
 		"agent_id":      snap.AgentID,
 		"status":        snap.Status,
@@ -409,7 +433,7 @@ func (s *Server) handleWatchSession(ctx context.Context, req mcp.CallToolRequest
 		"waiting_for":   snap.WaitingFor,
 		"checkpoint":    snap.Checkpoint,
 		"workspace_id":  snap.WorkspaceID,
-		"error_message": snap.ErrorMessage,
+		"error_message": sessionErrorMessage(ctx, snap),
 		"updated_at":    snap.UpdatedAt,
 	})
 }
@@ -425,7 +449,7 @@ func (s *Server) handleSend(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	}
 
 	if err := s.mgr.SendMessage(ctx, sid, msg); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to send message: %v", err)), nil
+		return toolFailure(ctx, "failed to send message", err), nil
 	}
 
 	state, _ := s.mgr.GetStatus(sid)
@@ -434,13 +458,13 @@ func (s *Server) handleSend(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		status = string(state.Status)
 	}
 
-	return jsonResult(map[string]any{
+	return jsonResult(ctx, map[string]any{
 		"ok":     true,
 		"status": status,
 	})
 }
 
-func (s *Server) handleResult(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (s *Server) handleResult(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sid := argStr(req, "session_id")
 	if sid == "" {
 		return mcp.NewToolResultError("session_id is required"), nil
@@ -451,12 +475,12 @@ func (s *Server) handleResult(_ context.Context, req mcp.CallToolRequest) (*mcp.
 
 	state, err := s.mgr.GetResult(sid)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to get result: %v", err)), nil
+		return toolFailure(ctx, "failed to get result", err), nil
 	}
 
 	images, err := s.mgr.ReadImages(sid)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to get result images: %v", err)), nil
+		return toolFailure(ctx, "failed to get result images", err), nil
 	}
 	var imageFilenames []string
 	for _, image := range images {
@@ -475,7 +499,7 @@ func (s *Server) handleResult(_ context.Context, req mcp.CallToolRequest) (*mcp.
 		"images":                imageFilenames,
 		"confirmations":         state.Confirmations,
 		"recommended_questions": state.RecommendedQuestions,
-		"error_message":         state.ErrorMessage,
+		"error_message":         sessionErrorMessage(ctx, state),
 	})
 	contents = append(contents, mcp.NewTextContent(string(jsonData)))
 
@@ -557,7 +581,7 @@ func (s *Server) handleListSessions(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	return jsonResult(out)
+	return jsonResult(ctx, out)
 }
 
 func mapRemoteStatus(s string) session.Status {
@@ -577,7 +601,7 @@ func mapRemoteStatus(s string) session.Status {
 	}
 }
 
-func (s *Server) handleStopSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (s *Server) handleStopSession(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sid := argStr(req, "session_id")
 	if sid == "" {
 		return mcp.NewToolResultError("session_id is required"), nil
@@ -587,10 +611,10 @@ func (s *Server) handleStopSession(_ context.Context, req mcp.CallToolRequest) (
 	}
 
 	if err := s.mgr.StopSession(sid); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to stop session: %v", err)), nil
+		return toolFailure(ctx, "failed to stop session", err), nil
 	}
 
-	return jsonResult(map[string]any{"ok": true})
+	return jsonResult(ctx, map[string]any{"ok": true})
 }
 
 func (s *Server) handleListFiles(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -603,16 +627,20 @@ func (s *Server) handleListFiles(ctx context.Context, req mcp.CallToolRequest) (
 	}
 
 	var agentID, workspaceID string
-	if state, err := s.mgr.GetStatus(sid); err == nil {
+	if state, err := s.mgr.GetStatus(sid); err == nil && state != nil {
 		agentID = state.AgentID
 		workspaceID = state.WorkspaceID
+	} else if leaseFrom(ctx) != nil {
+		// Only the resolved tenant manager establishes ownership. Keep the
+		// upstream-history fallback exclusively for local stdio callers.
+		return mcp.NewToolResultError(session.ErrSessionUnavailable.Error()), nil
 	}
 
 	files, err := s.client.ListFiles(ctx, sid, agentID, workspaceID, argStr(req, "category"))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list files: %v", err)), nil
+		return toolFailure(ctx, "failed to list files", err), nil
 	}
-	return jsonResult(files)
+	return jsonResult(ctx, files)
 }
 
 func (s *Server) handleListTables(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -622,9 +650,9 @@ func (s *Server) handleListTables(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	tables, err := s.client.ListTables(ctx, dbID)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list tables: %v", err)), nil
+		return toolFailure(ctx, "failed to list tables", err), nil
 	}
-	return jsonResult(tables)
+	return jsonResult(ctx, tables)
 }
 
 func (s *Server) handleListImportedTables(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -632,9 +660,9 @@ func (s *Server) handleListImportedTables(ctx context.Context, req mcp.CallToolR
 	// workspace are returned (across databases).
 	tables, err := s.client.ListImportedTables(ctx, argStr(req, "database_id"), argStr(req, "workspace_id"))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list imported tables: %v", err)), nil
+		return toolFailure(ctx, "failed to list imported tables", err), nil
 	}
-	return jsonResult(tables)
+	return jsonResult(ctx, tables)
 }
 
 func (s *Server) handleImportDatabase(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -665,17 +693,17 @@ func (s *Server) handleImportDatabase(ctx context.Context, req mcp.CallToolReque
 		WorkspaceID: argStr(req, "workspace_id"),
 	})
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to import: %v", err)), nil
+		return toolFailure(ctx, "failed to import", err), nil
 	}
-	return jsonResult(map[string]any{"ok": true, "database_id": dbID, "tables": tables})
+	return jsonResult(ctx, map[string]any{"ok": true, "database_id": dbID, "tables": tables})
 }
 
 func (s *Server) handleSearchInstances(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	instances, err := s.client.ListInstances(ctx, argStr(req, "search_key"), argStr(req, "db_type"), 1, 50)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to search instances: %v", err)), nil
+		return toolFailure(ctx, "failed to search instances", err), nil
 	}
-	return jsonResult(instances)
+	return jsonResult(ctx, instances)
 }
 
 func (s *Server) handleSearchDatabases(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -685,9 +713,9 @@ func (s *Server) handleSearchDatabases(ctx context.Context, req mcp.CallToolRequ
 	}
 	dbs, err := s.client.SearchDatabases(ctx, key, 1, 50)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to search databases: %v", err)), nil
+		return toolFailure(ctx, "failed to search databases", err), nil
 	}
-	return jsonResult(dbs)
+	return jsonResult(ctx, dbs)
 }
 
 func (s *Server) handleListWorkspaces(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -697,9 +725,9 @@ func (s *Server) handleListWorkspaces(ctx context.Context, req mcp.CallToolReque
 	}
 	workspaces, err := s.client.ListWorkspaces(ctx, wsType)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list workspaces: %v", err)), nil
+		return toolFailure(ctx, "failed to list workspaces", err), nil
 	}
-	return jsonResult(workspaces)
+	return jsonResult(ctx, workspaces)
 }
 
 func (s *Server) handleListAgents(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -709,9 +737,9 @@ func (s *Server) handleListAgents(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	agents, err := s.client.ListCustomAgents(ctx, status, argStr(req, "workspace_id"))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to list agents: %v", err)), nil
+		return toolFailure(ctx, "failed to list agents", err), nil
 	}
-	return jsonResult(agents)
+	return jsonResult(ctx, agents)
 }
 
 // argInt64 reads a numeric argument; JSON numbers arrive as float64 and some
@@ -749,11 +777,11 @@ func (s *Server) handleGetUploadSignature(ctx context.Context, req mcp.CallToolR
 
 	sig, err := s.client.GetFileUploadSignature(ctx, fileName, fileSize)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to get upload signature: %v", err)), nil
+		return toolFailure(ctx, "failed to get upload signature", err), nil
 	}
 
 	ossKey := sig.UploadDir + "/" + fileName
-	return jsonResult(map[string]any{
+	return jsonResult(ctx, map[string]any{
 		"upload_host": sig.UploadHost,
 		"oss_key":     ossKey,
 		// Ready-to-use form fields for the multipart POST; the file part
@@ -791,14 +819,14 @@ func (s *Server) handleUploadCallback(ctx context.Context, req mcp.CallToolReque
 
 	fileID, err := s.client.FileUploadCallback(ctx, fileName, ossKey, fileSize)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("upload callback failed: %v", err)), nil
+		return toolFailure(ctx, "upload callback failed", err), nil
 	}
 	if fileID == "" {
 		// Legacy fallback: the upload dir doubles as the file ID.
 		fileID = path.Dir(ossKey)
 	}
 
-	return jsonResult(map[string]any{
+	return jsonResult(ctx, map[string]any{
 		"file_id":   fileID,
 		"file_name": fileName,
 		"size":      fileSize,
