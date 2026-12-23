@@ -217,17 +217,23 @@ func checkAgentYAML(node *yaml.Node) error {
 
 func checkTAGYAML(node *yaml.Node) error {
 	fields, err := agentYAMLFields(node, "identity.agents.jwt.tag", map[string]string{
-		"jwks_url": "!!str", "audience": "!!str", "allowed_subjects": "!!seq",
+		"jwks_url": "!!str", "audience": "!!str", "allowed_subjects": "!!seq", "allowed_tenant_id": "!!str",
 	})
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{"jwks_url", "audience", "allowed_subjects"} {
-		if len(fields[name]) == 0 {
-			return errors.New("identity.agents.jwt.tag requires jwks_url, audience and allowed_subjects")
+	if len(fields["allowed_subjects"]) == 0 && len(fields["allowed_tenant_id"]) == 0 {
+		return errors.New("identity.agents.jwt.tag requires allowed_subjects or allowed_tenant_id")
+	}
+	for _, value := range fields["allowed_tenant_id"] {
+		if !validTAGSegment(unwrapYAML(value).Value) {
+			return errors.New("identity.agents.jwt.tag.allowed_tenant_id requires an exact Feishu tenant ID")
 		}
 	}
 	for _, name := range []string{"jwks_url", "audience"} {
+		if len(fields[name]) == 0 {
+			return errors.New("identity.agents.jwt.tag requires jwks_url and audience")
+		}
 		for _, value := range fields[name] {
 			if !validTAGHTTPSURL(unwrapYAML(value).Value) {
 				return errors.New("identity.agents.jwt.tag requires absolute HTTPS URLs without userinfo or fragments")

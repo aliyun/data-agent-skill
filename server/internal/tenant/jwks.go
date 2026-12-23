@@ -26,14 +26,15 @@ const (
 
 // Published key maps and RSA keys are immutable.
 type tagVerifier struct {
-	root     context.Context
-	cancel   context.CancelFunc
-	client   *http.Client
-	jwksURL  string
-	audience string
-	subjects map[string]struct{}
-	slots    chan struct{}
-	now      func() time.Time
+	root            context.Context
+	cancel          context.CancelFunc
+	client          *http.Client
+	jwksURL         string
+	audience        string
+	subjects        map[string]struct{}
+	allowedTenantID string
+	slots           chan struct{}
+	now             func() time.Time
 
 	mu          sync.Mutex
 	keys        map[string]*rsa.PublicKey
@@ -82,6 +83,9 @@ func newTAGVerifier(baseCtx context.Context, cfg config.TAGJWTConfig, refreshSlo
 	}
 	for _, subject := range cfg.AllowedSubjects {
 		v.subjects[subject] = struct{}{}
+	}
+	if cfg.AllowedSubjects == nil {
+		v.allowedTenantID = cfg.AllowedTenantID
 	}
 	return v
 }

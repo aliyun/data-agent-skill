@@ -131,7 +131,7 @@ func (v *tagVerifier) Verify(ctx context.Context, token string) (*Claims, error)
 		}
 	}
 	// Check every required signed field before distinguishing authorization.
-	if _, allowed := v.subjects[subject]; !allowed {
+	if _, allowed := v.subjects[subject]; !allowed && tenantID != v.allowedTenantID {
 		return nil, errTAGUnauthorizedSubject
 	}
 	return &Claims{UserID: user, Email: email, TenantID: tenantID, AgentID: agentID, ExpiresAt: time.Unix(exp, 0)}, nil

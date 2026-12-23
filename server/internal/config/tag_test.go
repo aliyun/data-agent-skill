@@ -195,23 +195,28 @@ func TestTAGDefaultsDeepCopy(t *testing.T) {
 
 func TestTAGHandBuiltValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*IdentityAgent){
-		"missing platform token":     func(a *IdentityAgent) { a.AuthToken = "" },
-		"missing token header":       func(a *IdentityAgent) { a.Headers.Token = "" },
-		"JWT disabled":               func(a *IdentityAgent) { a.JWT.Enabled = false },
-		"bearer JWT":                 func(a *IdentityAgent) { a.JWT.TokenFormat = "bearer" },
-		"legacy JWT header":          func(a *IdentityAgent) { a.JWT.Header = "x-aily-jwt" },
-		"other JWT header":           func(a *IdentityAgent) { a.JWT.Header = "X-Other" },
-		"conflicting JWT header":     func(a *IdentityAgent) { a.Headers.Token = TAGIdentityHeader },
-		"user header":                func(a *IdentityAgent) { a.Headers.User = "X-User" },
-		"email header":               func(a *IdentityAgent) { a.Headers.Email = "X-Email" },
-		"HMAC key":                   func(a *IdentityAgent) { a.JWT.Secret = "SENSITIVE_VALUE" },
-		"HMAC key list":              func(a *IdentityAgent) { a.JWT.Secrets = []string{"SENSITIVE_VALUE"} },
-		"empty HMAC key list":        func(a *IdentityAgent) { a.JWT.Secrets = []string{} },
-		"HMAC environment":           func(a *IdentityAgent) { a.JWT.SecretEnv = "TAG_TEST_SECRET" },
-		"claims":                     func(a *IdentityAgent) { a.JWT.RequiredClaims = &JWTRequiredClaims{} },
-		"missing tag":                func(a *IdentityAgent) { a.JWT.Tag = nil },
-		"empty tag":                  func(a *IdentityAgent) { a.JWT.Tag = &TAGJWTConfig{} },
-		"empty subjects":             func(a *IdentityAgent) { a.JWT.Tag.AllowedSubjects = nil },
+		"missing platform token": func(a *IdentityAgent) { a.AuthToken = "" },
+		"missing token header":   func(a *IdentityAgent) { a.Headers.Token = "" },
+		"JWT disabled":           func(a *IdentityAgent) { a.JWT.Enabled = false },
+		"bearer JWT":             func(a *IdentityAgent) { a.JWT.TokenFormat = "bearer" },
+		"legacy JWT header":      func(a *IdentityAgent) { a.JWT.Header = "x-aily-jwt" },
+		"other JWT header":       func(a *IdentityAgent) { a.JWT.Header = "X-Other" },
+		"conflicting JWT header": func(a *IdentityAgent) { a.Headers.Token = TAGIdentityHeader },
+		"user header":            func(a *IdentityAgent) { a.Headers.User = "X-User" },
+		"email header":           func(a *IdentityAgent) { a.Headers.Email = "X-Email" },
+		"HMAC key":               func(a *IdentityAgent) { a.JWT.Secret = "SENSITIVE_VALUE" },
+		"HMAC key list":          func(a *IdentityAgent) { a.JWT.Secrets = []string{"SENSITIVE_VALUE"} },
+		"empty HMAC key list":    func(a *IdentityAgent) { a.JWT.Secrets = []string{} },
+		"HMAC environment":       func(a *IdentityAgent) { a.JWT.SecretEnv = "TAG_TEST_SECRET" },
+		"claims":                 func(a *IdentityAgent) { a.JWT.RequiredClaims = &JWTRequiredClaims{} },
+		"missing tag":            func(a *IdentityAgent) { a.JWT.Tag = nil },
+		"empty tag":              func(a *IdentityAgent) { a.JWT.Tag = &TAGJWTConfig{} },
+		"missing scope":          func(a *IdentityAgent) { a.JWT.Tag.AllowedSubjects = nil },
+		"empty subjects with tenant": func(a *IdentityAgent) {
+			a.JWT.Tag.AllowedSubjects = []string{}
+			a.JWT.Tag.AllowedTenantID = "tenant-1"
+		},
+		"invalid tenant":             func(a *IdentityAgent) { a.JWT.Tag.AllowedTenantID = "tenant-*" },
 		"duplicate subjects":         func(a *IdentityAgent) { a.JWT.Tag.AllowedSubjects = []string{validTAGSubject, validTAGSubject} },
 		"partial subject":            func(a *IdentityAgent) { a.JWT.Tag.AllowedSubjects = []string{"agent-1"} },
 		"old enterprise email claim": func(a *IdentityAgent) { a.SessionNameClaim = "enterprise_email" },
@@ -289,6 +294,41 @@ func TestTAGURLsAreBoundedHTTPSAndVerbatim(t *testing.T) {
 		if err != nil || c.Identity.Agents["tagged"].JWT.Tag.Audience != audience {
 			t.Fatalf("audience must remain verbatim: %v", err)
 		}
+	}
+}
+
+func TestTAGTenantAuthorizationYAML(t *testing.T) {
+	clearEnv(t)
+	const subjects = "          allowed_subjects:\n            - " + validTAGSubject + "\n"
+	const tenantLine = "          allowed_tenant_id: "
+	const tenantID = "001234567890123456789"
+	tenantOnly := strings.Replace(tagAgentYAML, subjects, tenantLine+"'"+tenantID+"'\n", 1)
+	for _, body := range []string{tenantOnly, tenantOnly + subjects} {
+		writeConfig(t, body)
+		cfg, _, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.ValidateTransport("streamable-http"); err != nil {
+			t.Fatal(err)
+		}
+		tag := cfg.Identity.Agents["tagged"].JWT.Tag
+		wantSubjects := []string(nil)
+		if body != tenantOnly {
+			wantSubjects = []string{validTAGSubject}
+		}
+		if tag.AllowedTenantID != tenantID || !reflect.DeepEqual(tag.AllowedSubjects, wantSubjects) {
+			t.Fatal("decoded tenant ID or subject allowlist changed")
+		}
+	}
+	for _, invalid := range []string{
+		"''", "null", "123", "true", "[]", "{}", "'*'", "'tenant-*'", "' tenant-1'", "'tenant/extra'",
+		"'wimse://ai.feishu.cn/tenant/tenant-1'", "'tenant%2D1'", "'.'", "'..'",
+	} {
+		rejectMultiYAML(t, strings.Replace(tagAgentYAML, subjects, tenantLine+invalid+"\n", 1))
+	}
+	for _, invalid := range []string{"[]", "null", "['agent-1']"} {
+		rejectMultiYAML(t, tenantOnly+"          allowed_subjects: "+invalid+"\n")
 	}
 }
 

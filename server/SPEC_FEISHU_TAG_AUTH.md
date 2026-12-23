@@ -59,7 +59,7 @@ FAQ 明确：**插件认证类型选择“自托管”时，不下发 `X-Tag-Ide
 
 1. 新增显式 `feishu_tag` JWT provider，与现有 HS256/Header 接入方共存。
 2. 对每个远程协议请求校验平台 token 和 TAG JWT，不按方法豁免。
-3. 使用管理员指定 JWKS、RS256、固定 issuer/typ、精确 audience 和完整 sub 白名单。
+3. 使用管理员指定 JWKS、RS256、固定 issuer/typ、精确 audience 和完整 sub 白名单；未配置白名单时可按完整 sub 的租户段授权。
 4. 将 TAG 员工与智能体身份映射到现有 Principal、Tenant 和审计链路。
 5. 复用协议会话所有权、短期 token 续期、历史隔离和 SDK 默认凭证链 + STS。
 6. 保持错误、网络、缓存和并发有界，提供本地与真实平台分层验收。
@@ -138,7 +138,8 @@ identity:
 | `provider` | 省略默认 `hs256`；显式支持 `hs256/feishu_tag` |
 | `tag.jwks_url` | 管理员提供的完整 HTTPS JWKS 地址 |
 | `tag.audience` | 插件登记的完整 HTTPS MCP Server URL，含路径，保留原文 |
-| `tag.allowed_subjects` | 非空、无重复的完整智能体 sub 白名单 |
+| `tag.allowed_subjects` | 非空、无重复的完整智能体 sub 白名单；配置后只按完整 sub 授权 |
+| `tag.allowed_tenant_id` | 仅在省略 `allowed_subjects` 时使用，与已验签 `sub` 中的租户段精确比对；只填租户 ID，不填 URI |
 
 TAG 的算法 RS256、issuer `https://ai.feishu.cn` 和 typ `tag-identity+jwt` 固定，不配置任意算法或签发方。
 
@@ -147,7 +148,7 @@ TAG 的算法 RS256、issuer `https://ai.feishu.cn` 和 typ `tag-identity+jwt` �
 1. 平台 token 继续必需且全局唯一；raw/Bearer、环境引用互斥、重复/冲突 Header 与新旧配置混用沿用现有校验。
 2. TAG 必须启用 JWT，JWT 格式仅 raw。Header 省略默认 `X-Tag-Identity-Token`，显式值只允许标准名称的大小写变化。TAG profile 不配置普通 user/email Header。
 3. `jwks_url/audience` 必须是 HTTPS 绝对 URL，禁止 userinfo/fragment。audience 不根据 Host 或代理 Header 推导，不规范化路径、大小写或末尾斜杠后匹配。
-4. allowed_subjects 必须是结构正确的完整 sub；拒绝空值、重复、通配符、部分作用域及模糊匹配。
+4. 至少配置 `allowed_subjects` 或 `allowed_tenant_id`。`allowed_subjects` 必须是非空的完整 sub 列表，拒绝重复、通配符和部分作用域；两者都配置时仅按完整 sub 匹配，不回退到租户。租户授权必须省略整个 `allowed_subjects` 字段，显式 `[]` 或 `null` 不算省略。`allowed_tenant_id` 必须是合法、非空的单段租户 ID。
 5. TAG 禁止混入 `secret/secret_env/secrets/required_claims`。HS256 禁止 tag 子配置；未知 provider、未知字段、错误类型及显式空/null 新结构均拒绝。
 6. TAG 的 session_name_claim 只支持映射后的 `user_id/email/tenant_id/agent_id`；其他旧 claim 拒绝。选择 email 时，签名邮箱缺失仍拒绝，不回退 user_id。
 7. 旧单接入 `identity.jwt` 出现 provider/tag 必须明确拒绝，不能静默忽略；不借此改造为全局 KnownFields。
@@ -176,9 +177,9 @@ TAG 的算法 RS256、issuer `https://ai.feishu.cn` 和 typ `tag-identity+jwt` �
 3. TAG Header 必须存在且非空。检查大小、三段结构、严格 JSON、固定 RS256/typ 和非空 kid；复用 strictJWTJSON 拒绝重复键和非法编码。
 4. 仅使用该接入方可信 JWKS 中 kid 对应的 RSA 公钥验签；旧 HS256 verifier 保持独立。
 5. 验证签发方、接收方、时间与字段类型。
-6. 解析已验签 sub 的固定 URI 结构；完整 sub 必须在白名单中。若 claw_token 存在，须与 sub 最后段一致。
+6. 解析已验签 sub 的完整 URI 结构。若 claw_token 存在，须与 sub 最后段一致。
 7. `lark_user_id` 必须为合法非空字符串，保留精度。可选 `lark_user_email` 只作签名辅助信息；普通 Header、旧 user_id、数字员工 ID 和邮箱不能替代员工 ID。
-8. 创建 TAG Principal、共享角色映射与审计值，生成 Registry 私有 verified context。
+8. 按完整 `sub` 白名单授权；仅在未配置白名单时，按已解析的租户段精确匹配 `allowed_tenant_id`。通过后创建 TAG Principal、共享角色映射与审计值，生成 Registry 私有 verified context。
 
 认证与授权通过前不读 POST body、不创建 Tenant/STS provider、不打开或恢复历史。TAG 无论缺失、为空、无效或过期都不能降级到 Header、其他 profile 或全局凭证。
 
@@ -198,7 +199,7 @@ TAG 的算法 RS256、issuer `https://ai.feishu.cn` 和 typ `tag-identity+jwt` �
 | --- | --- |
 | 重复、竞争或结构非法的身份 Header | 400 |
 | 平台 token 错误，JWT 缺失/无效/过期，错误 alg/typ/iss/aud，缺员工，JWKS 无可用 key | 401 |
-| 签名和协议校验通过，但完整 sub 不在白名单 | 403 |
+| 签名和协议校验通过，但完整 sub 或其租户段不在该接入方配置的授权范围内 | 403 |
 | 其他主体、未知或已过期协议会话 | 404 |
 | 现有容量与协议冲突 | 保持现有 429/409 等结果 |
 

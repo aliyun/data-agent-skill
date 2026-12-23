@@ -16,7 +16,8 @@ const (
 type TAGJWTConfig struct {
 	JWKSURL         string   `yaml:"jwks_url"`
 	Audience        string   `yaml:"audience"`
-	AllowedSubjects []string `yaml:"allowed_subjects"`
+	AllowedSubjects []string `yaml:"allowed_subjects,omitempty"`
+	AllowedTenantID string   `yaml:"allowed_tenant_id,omitempty"`
 }
 
 const (
@@ -77,6 +78,15 @@ func validTAGHTTPSURL(value string) bool {
 func (t TAGJWTConfig) validate() error {
 	if !validTAGHTTPSURL(t.JWKSURL) || !validTAGHTTPSURL(t.Audience) {
 		return errors.New("identity.agents.jwt.tag requires absolute HTTPS jwks_url and audience without userinfo or fragments")
+	}
+	if t.AllowedTenantID != "" && !validTAGSegment(t.AllowedTenantID) {
+		return errors.New("identity.agents.jwt.tag.allowed_tenant_id requires an exact Feishu tenant ID")
+	}
+	if t.AllowedSubjects == nil {
+		if t.AllowedTenantID == "" {
+			return errors.New("identity.agents.jwt.tag requires allowed_subjects or allowed_tenant_id")
+		}
+		return nil
 	}
 	if len(t.AllowedSubjects) == 0 {
 		return errors.New("identity.agents.jwt.tag.allowed_subjects must be nonempty")

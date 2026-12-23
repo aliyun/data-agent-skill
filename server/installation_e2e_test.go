@@ -1311,7 +1311,12 @@ func TestInstallationTAGE2E(t *testing.T) {
 			if profileAt < 0 {
 				t.Fatal("missing reviewed TAG profile")
 			}
-			second := strings.NewReplacer("    feishu_tag:\n", "    feishu_second:\n", "FEISHU_MCP_TOKEN", "FEISHU_SECOND_MCP_TOKEN", "session_name_prefix: feishu", "session_name_prefix: second").Replace(configuration[profileAt:])
+			second := strings.NewReplacer(
+				"    feishu_tag:\n", "    feishu_second:\n",
+				"FEISHU_MCP_TOKEN", "FEISHU_SECOND_MCP_TOKEN",
+				"session_name_prefix: feishu", "session_name_prefix: second",
+				"          allowed_subjects:\n            - \"wimse://ai.feishu.cn/tenant/<tenant-id>/agent/<agent-id>\"", "          allowed_tenant_id: \"installation-tenant\"",
+			).Replace(example[profileAt:])
 			configuration += second
 			p := startInstallationProcess(t, f, kind, configuration, false)
 			good := installationTAGHeaders(t, p, key, "primary", installationTAGClaims(installationTAGSubject, "tag-user", 120*time.Second), installationTAGToken)
@@ -1374,6 +1379,8 @@ func TestInstallationTAGE2E(t *testing.T) {
 				}
 				invalid = append(invalid, installationTAGDenial{name, installationTAGHeaders(t, p, signingKey, kid, claims, installationTAGToken), status})
 			}
+			outsideTenant := installationTAGClaims(otherTenant, "tag-user", 120*time.Second)
+			invalid = append(invalid, installationTAGDenial{"outside-allowed-tenant", installationTAGHeaders(t, p, key, "primary", outsideTenant, installationTAGOtherToken), 403})
 			// Denials must be before any Tenant/STS or Data Agent initialization.
 			for _, tc := range invalid {
 				if !t.Run("preflight/"+tc.name, func(t *testing.T) { installationReject(t, p, f, tc.headers, method, entry, "", body, tc.status) }) {

@@ -56,6 +56,9 @@ func newTAGHTTPFixture(t *testing.T, kind string) (*httpFixture, config.Config, 
 			},
 		}
 	}
+	cfg.Identity.Agents["tag"].JWT.Tag.AllowedTenantID = "tenant-a"
+	cfg.Identity.Agents["tag_other"].JWT.Tag.AllowedTenantID = "tenant-a"
+	cfg.Identity.Agents["tag_other"].JWT.Tag.AllowedSubjects = nil
 	cfg.ApplyDefaults()
 	if err := cfg.ValidateTransport(kind); err != nil {
 		t.Fatal(err)
@@ -143,6 +146,43 @@ func TestTAGHTTPGoldenLifecycleAndPrincipalIsolation(t *testing.T) {
 			}
 			p.close(t, f)
 			awaitHTTP(t, func() bool { n, in := f.counts(); return n == 0 && in == 0 })
+		})
+	}
+}
+
+func TestTAGHTTPAuthorizationScopes(t *testing.T) {
+	for _, kind := range []string{"streamable-http", "sse"} {
+		t.Run(kind, func(t *testing.T) {
+			f, cfg, key, _ := newTAGHTTPFixture(t, kind)
+			exp := time.Now().Add(time.Minute)
+			a := tagHTTPCaller(t, cfg, key, "tag_other", "employee", "tenant-a", "agent-a", exp, nil)
+			b := tagHTTPCaller(t, cfg, key, "tag_other", "employee", "tenant-a", "unlisted-agent", exp, nil)
+			p := openAgentHTTPProtocol(t, f, kind, a)
+			p.post(t, f, agentHTTPNotification, true)
+			assertMultiAgentProbe(t, p.post(t, f, agentHTTPCall, false), a)
+			f.rejectBeforeDispatch(t, multiAgentHTTPRequest(t, f, b, "POST", p.path, p.id, agentHTTPCall), 404)
+
+			for _, tc := range []struct {
+				profile, tenant, agent string
+				change                 func(jwt.MapClaims)
+				status                 int
+			}{
+				{"tag_other", "tenant-b", "agent-a", nil, 403},
+				{"tag_other", "tenant-a-extra", "agent-a", nil, 403},
+				{"tag_other", "Tenant-a", "agent-a", nil, 403},
+				{"tag", "tenant-a", "unlisted-agent", nil, 403},
+				{"tag_other", "tenant-a", "agent-a", func(c jwt.MapClaims) { c["aud"] = tagHTTPAudience + "/" }, 401},
+				{"tag_other", "tenant-a", "agent-a", func(c jwt.MapClaims) { delete(c, "lark_user_id") }, 401},
+				{"tag_other", "tenant-a", "agent-a", func(c jwt.MapClaims) { c["sub"] = "wimse://ai.feishu.cn/tenant/tenant-a" }, 401},
+			} {
+				caller := tagHTTPCaller(t, cfg, key, tc.profile, "employee", tc.tenant, tc.agent, exp, tc.change)
+				f.rejectBeforeDispatch(t, multiAgentHTTPRequest(t, f, caller, "POST", p.path, p.id, agentHTTPCall), tc.status)
+			}
+			p.close(t, f)
+			p = openAgentHTTPProtocol(t, f, kind, b)
+			p.post(t, f, agentHTTPNotification, true)
+			assertMultiAgentProbe(t, p.post(t, f, agentHTTPCall, false), b)
+			p.close(t, f)
 		})
 	}
 }

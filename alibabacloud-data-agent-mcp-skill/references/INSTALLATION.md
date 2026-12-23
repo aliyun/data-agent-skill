@@ -160,7 +160,8 @@ identity:
 
 - 通过受管环境或服务端安全 `.env` 注入 `FEISHU_MCP_TOKEN`（裸 token，不含 Bearer 前缀）；变量名是示例，不是内置变量。每个请求同时携带 `Authorization: Bearer <平台 token>` 与 `X-Tag-Identity-Token: <飞书签发 TAG JWT>`。**HTTP GET/POST/DELETE、initialize、notifications、tools/list/call，以及 SSE GET /sse 和 POST /message 全部必需双凭证**，不能只在握手时鉴权。
 - TAG 固定 RS256、issuer `https://ai.feishu.cn`、typ `tag-identity+jwt`，用管理员指定的 HTTPS JWKS 验签；不配置 `secret/secret_env/secrets/required_claims`，不使用自签 JWT 或客户端传入的公钥作为生产信任来源。JWT 的 `aud` 必须与登记的完整 HTTPS MCP URL（含路径）原文相等，末尾斜杠等差异也拒绝。
-- `allowed_subjects` 是非空、结构合法的**完整 sub 精确白名单**；不支持通配符、部分 tenant/agent、末段智能体 ID 或 `claw_token` 匹配。未知 provider/字段属于启动错误；已验签但未获授权的完整 sub 返回 403，缺凭证、错误 JWT/aud 或缺员工返回 401。
+- `allowed_subjects` 是非空、结构合法的**完整 sub 精确白名单**。若要授权同一飞书租户内所有通过鉴权的智能体，删除整个 `allowed_subjects` 字段，在同一层配置 `allowed_tenant_id: "<tenant-id>"`（只填租户 ID，不填 `wimse://...`）。同时配置两者时只按完整 sub 授权，不回退到租户匹配；显式 `allowed_subjects: []`、`null` 或两者均缺失都会报启动错误。不支持通配符或前缀匹配。
+- 未知 provider/字段属于启动错误；JWT 有效但不在配置的主体或租户授权范围内返回 403，缺凭证、错误 JWT/aud 或缺员工返回 401。
 - `sub` 的租户/智能体段映射为 tenant/agent，签名 `lark_user_id` 是必需员工身份；邮箱、数字员工、普通用户 Header 不能替代。TAG JWT 缺失、无效或过期均不降级。短期 JWT 必须有 `iat/nbf/exp/jti`，寿命最多 300 秒；同主体续期不改变历史归属，过期协议会话须重新 initialize，不能复活。
 - `session_name_claim` 仅支持映射后的 `user_id/email/tenant_id/agent_id`；选择 email 时每次签名邮箱必须存在。缓存 STS provider 保留首次初始化的审计名，后续邮箱变化不改变授权/主体或阻断缓存调用，也不自动更新该审计名；推荐稳定的 user_id。TAG 使用独立 `tag_jwt` 主体，接入方、tenant、agent、员工任一不同不能共享协议会话或历史；token、key 或有效期变化不改变同一主体。
 - 所有通过鉴权的员工仍共享 `default_role`。完整 sub 白名单授权智能体，不是逐员工名单；RoleSessionName 只作审计，不提供逐员工云端 ACL，TAG JWT 不作为云凭证透传。SDK 默认凭证链与 STS 保持原路径。
@@ -169,7 +170,7 @@ identity:
 
 创建企业自建 MCP 插件（非 ISV 发布路径），登记实际可达的 HTTPS URL/transport；静态鉴权扩展声明必填且 `secret: true` 的凭据输入项，注入 Authorization Bearer。真实 token 不写进插件包或 `mcp.json.headers`。由 **AI 同事管理员**连接插件、输入与服务端一致的共享 token 并设为默认凭证，员工无需逐人配置。
 
-选择支持 TAG 的认证类型，**不要选择“自托管”认证类型**，并开启“JWT 身份传递”；这里的选项与企业自行部署 MCP Server 无关。从管理员取得可信 JWKS 地址、完整智能体 sub、登记的完整公开 MCP URL 与插件管理授权，再开展真实联调。详细契约见 [TAG SPEC](../../server/SPEC_FEISHU_TAG_AUTH.md)；独立安装 Skill 时由部署方提供对应版本 SPEC。
+选择支持 TAG 的认证类型，**不要选择“自托管”认证类型**，并开启“JWT 身份传递”；这里的选项与企业自行部署 MCP Server 无关。从管理员取得可信 JWKS 地址、完整智能体 sub（按租户授权时使用飞书租户 ID）、登记的完整公开 MCP URL 与插件管理授权，再开展真实联调。详细契约见 [TAG SPEC](../../server/SPEC_FEISHU_TAG_AUTH.md)；独立安装 Skill 时由部署方提供对应版本 SPEC。
 
 本地 TAG E2E 使用真实 main 子进程、合成 RS256 JWT、本地 TLS JWKS、SDK/STS 与 Data Agent mock，只证明本地端到端链路，**不是飞书签发、真实 STS 或云权限验收**。现有单接入配置已另行跑通真实 STS、chinook 分析会话创建/等待/结果与重启历史恢复，证据见 [TAG SPEC](../../server/SPEC_FEISHU_TAG_AUTH.md)。这不替代 TAG 平台验收：当前未提供真实飞书 JWKS/sub/公开 URL 和插件管理授权，实际平台双凭证/续期及差异员工云权限未验收，不发送消息、发布插件或修改云权限。
 
